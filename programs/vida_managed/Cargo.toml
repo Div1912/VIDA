@@ -1,0 +1,15 @@
+[package]
+name = "vida_managed"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal non-pooled VIDA managed account custody and bounded keeper delegation program"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+no-entrypoint = []
+
+[dependencies]
+borsh = { version = "=1.5.7", features = ["derive"] }
+solana-program = "=2.2.1"

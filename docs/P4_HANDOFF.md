@@ -47,7 +47,7 @@ Controls MUST never be mislabeled as on-chain if they execute only in Node.js/SQ
 | --- | --- | --- |
 | Asset ownership & tx signature validity | **On-chain / Venue** (Solana runtime + SPL Token + Phoenix Trader `owner` signer) | **On-chain** (`VIDA` Anchor program `owner` / `delegate` PDA checks) |
 | Perp order price bound & reduce-only flag | **Venue-enforced** (Phoenix `PlaceOrder` `priceInTicks`, `OrderFlags::ReduceOnly`) + **Service-computed** (`computeConservativePerpPriceBound`) | **On-chain + Venue** (program verifies limit tick / slippage / reduce-only bounds before CPI) |
-| Phoenix withdrawal 150-slot cooldown | **Venue-enforced** (Phoenix program enforces cooldown on `WithdrawFunds`) | **Venue-enforced** (unchanged; Surfpool + devnet tested) |
+| Phoenix withdrawal 150-slot cooldown | **Venue-enforced** (Phoenix program enforces cooldown on `WithdrawFunds`) | **Venue-enforced** (unchanged; verified on local Surfpool; public Devnet **BLOCKED**) |
 | External withdrawal destination = owner | **On-chain** (user wallet directly signs `WithdrawFunds` / SPL transfer) | **On-chain** (VIDA program enforces `owner` signer + `destination.owner == owner`; keeper blocked) |
 | Trade delegation scope, expiry, pause & revocation | **Service-only** (`StrategyApplicationService` + SQLite `authoritative_accounts`; NO on-chain keeper yet) | **On-chain** (VIDA Anchor `AccountConfig` PDA rejects expired/revoked/paused keeper CPIs) |
 | Max notional & slippage policy limits | **Service-only** (`evaluateStrategyDecision` + `authorizeOperation` + SQLite policy) | **On-chain + Service** (program stores and checks hard policy limits on CPI invocation) |
@@ -57,18 +57,16 @@ Controls MUST never be mislabeled as on-chain if they execute only in Node.js/SQ
 
 ---
 
-## 5. Exact First P4 Task & Prerequisites
+## 5. P4.1 Completion & P4.2 Prerequisites
 
-### Prerequisites (Currently Blocked / Unqualified — see `docs/CAPABILITY_MATRIX.md`)
-1. **Rust / Solana CLI / Anchor Toolchain Qualification**: Verify installed toolchain versions in WSL (`rustc`, `cargo`, `solana`, `anchor`, BPF/SBF build tools) and qualify deterministic compilation + `cargo test` / Anchor test execution.
-2. **Local Surfpool Program Deploy & Adversarial Test Gate**: Deploy the initial VIDA Managed Custody & Keeper Delegation Anchor program onto local Surfpool (`127.0.0.1:8899`) and pass adverse on-chain tests (cross-account theft attempt, keeper external withdrawal attempt, expired/revoked delegate rejection, paused owner override, parameter bound overflow).
-3. **Deployed Devnet / Deployed Program Gates (P0/P2)**: Re-attempt deployed devnet deployment & program verification once toolchain and network access are authorized (requires explicit user confirmation before any non-local spend or deployed mutation).
+### P4.1 Completed Locally on Surfpool (`programs/vida_managed`)
+1. **Qualified Toolchain (`rust-toolchain.toml`, `Cargo.toml`, `Cargo.lock`):** Pinned `Rust 1.100.1` / `Cargo 1.100.1` alongside `solana-cli 4.4.2` (`cargo-build-sbf 4.5.0`, platform-tools `v1.57`) and `surfpool 1.9.0` in WSL2 Ubuntu `24.04.2 LTS`, using native `solana-program =2.2.1` and `borsh =1.5.7` while leaving locked TypeScript dependencies (`@solana/kit@8.6.0`, `@ellipsis-labs/rise@0.13.0`) unmodified.
+2. **Venue Authority & Minimal Non-Pooled Program Proven (`npm run test:p4`, `cargo test -p vida_managed`):**
+   - Verified `Custody PDA` SPL ATA ownership, Phoenix `RegisterTrader` PDA authority (`SetTraderCapabilitiesDelegated` remains local fixture-admin-gated), native `DelegateTrader` (`positionAuthority` can place orders while `WithdrawFunds` rejects non-`authority`), and Jupiter V2 `/swap/v2/build` CPI with `wrapAndUnwrapSol=false`.
+   - Built and deployed `programs/vida_managed` (`132K` SBF) on Surfpool, proving `InitializeAccount`, `OwnerDepositSpl`, `ExecutePhoenixDeposit`, `ExecuteJupiterSwap`, `ExecutePhoenixOrder` (SHORT & `ReduceOnly`), `SetPaused`, unilateral owner recovery without keeper cooperation, `ExecutePhoenixWithdrawToCustody` + `OwnerWithdrawSpl`, `UpdatePolicy`, `SetKeeper`, and all 11 adverse rejections (`6004`–`6017`).
 
-### Exact First P4 Task
-**P4.1 — Toolchain Qualification & Minimal VIDA Managed Custody / Trade-Only Delegate Program (Local Surfpool First)**:
-1. Check `rustup`, `solana-cli`, and `anchor-cli` availability and pin exact versions in `docs/CAPABILITY_MATRIX.md` (do NOT modify locked TypeScript dependencies).
-2. Design and test a minimal Anchor program (`programs/vida_vault` or equivalent) implementing ONLY:
-   - Per-owner custody PDA (`AccountConfig` + owned token/collateral vaults; zero pooled funds),
-   - Owner-signed deposit, owner-signed external withdrawal (strictly to owner ATA), owner-signed pause/delegate-revocation,
-   - Scoped `keeper_delegate` authorization with expiry, revision, max notional, max slippage, and **no external withdrawal instruction path**.
-3. Prove on-chain rejection on adverse inputs against local Surfpool before wiring any keeper loop or P4 UI toggle.
+### Remaining Shared Execution Prerequisites for P4.2 & Deployment
+1. **Jupiter Refreshed-Quote `min_out_amount` Binding:** `vida_managed::ExecuteJupiterSwap` enforces explicit on-chain `min_out_amount` via pre/post token ATA delta, so off-chain Trade/Managed planners (`src/adapters/jupiter-spot.ts` / `src/runtime/trade-service.ts`) must derive and pass `minOutAmount` consistently when rebuilding routes after quote refresh rather than relying solely on opaque swap instruction bytes.
+2. **External Collateral Event vs Delta Classification:** Out-of-band external collateral deposits currently trigger `PAUSED_RECONCILIATION` and net delta exclusion in P3 Trade (`S2.8`); P4.2 Managed accounting must emit explicit reconciliation economic-event classification before auto-resuming keeper delegation.
+3. **Durable Cross-Process Coordination + On-Chain Replay:** Keep `withAccountLock` as a single-process FIFO guard, upgrade P4.2 worker orchestration with persistent SQLite/lease coordination across multiple processes, and bind keeper operations directly to `vida_managed`'s on-chain monotonic `next_auth_nonce`.
+4. **Upgrade Authority & Deployed Devnet / Mainnet Gates:** Local Surfpool builds leave `vida_managed` upgradeable via the local deployer keypair and `SetTraderCapabilitiesDelegated` admin-gated by the Phoenix fixture; deployed Devnet/Testnet P0/P2 gates remain **BLOCKED** and require explicit authorization before any external network deployment or funded execution.

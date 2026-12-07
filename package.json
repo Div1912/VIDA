@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
     "test:surfpool": "tsx --test scripts/p2-surfpool-integration.test.ts",
+    "test:p4": "tsx --test scripts/p4-managed-program.test.ts",
     "test:e2e": "playwright test",
     "p0:verify": "tsx scripts/p0-verify.ts"
   },

@@ -1,0 +1,3 @@
+[workspace]
+members = ["programs/vida_managed"]
+resolver = "2"

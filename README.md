@@ -32,10 +32,11 @@
 
 ## Stack & Dependencies
 
-- **Runtime:** Node.js `>=20.18.0`, TypeScript (strict ESM)
-- **Solana Client:** `@solana/kit` `8.6.0`, `@solana/sysvars` `8.6.0`
-- **Phoenix Perpetuals SDK:** `@ellipsis-labs/rise` `0.13.0`
+- **Runtime & Store:** Node.js `v24.15.0` (`node:sqlite` WAL + savepoints), TypeScript (`5.7.2`, strict ESM)
+- **Web App:** Next.js `15.5.12`, React `19.3.1`, Tailwind CSS `4.3.5`, `@wallet-standard/app` `1.1.1`, `@solana/wallet-standard-features` `1.5.0`
+- **Solana Client & Perpetuals:** `@solana/kit` `8.6.0`, `@solana/sysvars` `8.6.0`, `@ellipsis-labs/rise` `0.13.0`
 - **Spot Routing (Candidate):** Jupiter Swap V2 (`api.jup.ag/swap/v2`)
+- **On-Chain Program (`programs/vida_managed`):** Rust `1.100.1`, Agave CLI `4.4.2`, `cargo-build-sbf` `4.5.0`, `solana-program` `=2.2.1`, `borsh` `=1.5.7` (WSL2 Ubuntu `24.04.2 LTS`, tested against Surfpool `1.9.0`)
 
 ---
 
@@ -43,9 +44,10 @@
 
 | Phase | Status | Summary |
 | --- | --- | --- |
-| **P0 — Foundation & Route Qualification** | In Progress (Blocked) | `@solana/kit` & `@ellipsis-labs/rise` pinned; Solana devnet transport/finality proven; mainnet Phoenix SBF artifacts inspected. Blocked on devnet perp/spot test environment qualification. |
-| **P1 — Domain, Accounting & Contracts** | Implemented | Core domain, accounting, lifecycle, coordinator, deterministic replay, and service projection implemented in `src/domain/`. |
-| **P2–P7 — Execution, Managed & Parity** | Planned | Gated on P0 test-environment qualification and P1–P6 phase gates. |
+| **P0 — Foundation & Route Qualification** | Blocked (Deployed) / Simulated (Surfpool) | `@solana/kit@8.6.0` & `@ellipsis-labs/rise@0.13.0` pinned; Jupiter Swap V2 + Phoenix localnet fixture qualified on local Surfpool `1.9.0`; deployed Devnet/Testnet routes remain **BLOCKED**. |
+| **P1–P3 — Local Trade Application (Frozen)** | Verified Locally (`SIMULATED`) | Deterministic domain/accounting (`src/domain/`), `VidaSqliteStore` + App Router Trade UI (`app/`, `src/runtime/`, `components/`), crash-safe atomic settlement, wallet challenge auth, `40/40` `npm test`, `8/8` `npm run test:surfpool`, `1/1` Playwright E2E (`C09` extension signing remains `SIMULATED`). |
+| **P4.1 — Managed Custody & Keeper Program** | Verified Locally (`SIMULATED`) | `programs/vida_managed` + `src/managed/` SBF binary proves non-pooled Custody PDAs, owner-only external withdrawal, pause/revocation recovery, CPI allowlists, and 11 adverse rejections on local Surfpool (`3/3` Cargo tests, `npm run test:p4`). |
+| **P4.2–P7 — Keeper Runtime & Parity** | Planned | P4.2 off-chain keeper wiring, P5 hardening, P6 Hyperliquid parity, and deployed test/live promotion (gated on deployed authorization). |
 
 ---
 

@@ -243,3 +243,23 @@ None yet. Append concise records after actual work. Keep detailed logs in the re
   - `npm run test:surfpool`: **8 passed, 0 failed, 0 skipped** (`S2.1`–`S2.8` against Surfpool `1.9.0`).
 - **Handoff & Non-Claims (`docs/P4_HANDOFF.md`):**
   - Defined P4 custody/delegate proof requirements and on-chain vs service-only enforcement table. Local P3 Trade is frozen; deployed P0/P2 gates remain **BLOCKED**, Rust/Anchor toolchain is not yet qualified, and `C09` remains **SIMULATED**.
+
+## 2026-12-07 — P4.1 Managed Account Authority Qualification & Minimal Non-Pooled Program (`programs/vida_managed`)
+
+- **WSL2 Ubuntu `24.04.2 LTS` Toolchain Qualification (`rust-toolchain.toml`, `Cargo.toml`, `Cargo.lock`):**
+  - Pinned `rustc 1.100.1 (20ddd0171 2026-11-25)` / `cargo 1.100.1 (3acc79c0c 2026-11-05)`, `solana-cli 4.4.2 (src:1def29ed; feat:9fd5a0b5, client:Agave)`, and `cargo-build-sbf 4.5.0` (platform-tools `v1.57`) alongside `surfpool 1.9.0`; compiled and executed minimal SBF probe (`BmQvFag...`, `Ping` tx `676nR2x...`).
+  - Kept frozen TypeScript lockfile (`@solana/kit@8.6.0`, `@ellipsis-labs/rise@0.13.0`, `package-lock.json`) unmodified (added `"test:p4"` script alias only) and selected native `solana-program =2.2.1` + `borsh =1.5.7` instead of installing Anchor CLI/`avm`.
+- **Managed Venue Authority Proofs on Surfpool (`127.0.0.1:8899`):**
+  - **Spot ATA Custody:** `Custody PDA` (`FAMBNAZ...`) owns SPL ATAs for USDC, WSOL, `fakeUsdc`, and canonical collateral.
+  - **Phoenix PDA Authority & Native Delegation:** `RegisterTrader` accepts `Custody PDA` as `Trader.authority` (`Cue4QX3...`), while capability activation (`SetTraderCapabilitiesDelegated`) remains localnet fixture-admin-gated; CPI proofs confirmed `DepositFunds`, SOL-PERP `SHORT`, `ReduceOnly` close, and `WithdrawFunds` (`fakeUsdcAfter=20000000n`). Native `DelegateTrader` (`positionAuthority`) permitted `PlaceMarketOrder` while rejecting non-`authority` `WithdrawFunds`, proving `DelegateTrader` alone cannot enforce pause/expiry/policy bounds or Jupiter spot custody on-chain.
+  - **Jupiter Swap V2 CPI:** Confirmed `/swap/v2/build` CPI via PDA custody (`2KNcVR...`), noting `wrapAndUnwrapSol=false` is required so output stays inside `custody_wsol_ata` for on-chain balance-delta verification.
+- **Minimal Managed Program & TypeScript Client (`programs/vida_managed/src/*`, `src/managed/*`, `scripts/p4-managed-program.test.ts`):**
+  - Implemented `AccountConfig` (`["vida_account", owner]`, `349` bytes) and non-pooled `Custody PDA` (`["vida_custody", owner]`), owner-only external withdrawal (`OwnerWithdrawSpl`), `SetPaused`, `SetKeeper`, `UpdatePolicy`, CPI allowlists (`EMBERpYNE...`, `EtrnLzgbS...`, `JUP6LkbZb...`), perp tick/notional bounds, swap `min_out_amount` delta enforcement, and monotonic `next_auth_nonce` replay protection (`vida_managed.so`, `132K`).
+  - Direct Surfpool SBF execution (`npm run test:p4`) verified full positive lifecycle (including paused-keeper unilateral owner `ReduceOnly` close -> Jupiter WSOL->USDC swap -> 160-slot travel -> Phoenix collateral withdrawal to custody ATA -> `OwnerWithdrawSpl` back to owner wallet) AND all 11 adverse rejections: cross-owner (`6004`), unauthorized keeper withdrawal (`6004`), wrong payout destination (`6017`), unapproved mint/ATA (`6015`), expired/revoked keeper (`6006`/`6004`), stale `policy_version`/`account_revision` (`6007`/`6008`), replayed nonce (`6009`), amount limit (`6010`), unauthorized CPI target (`6014`), price/min-out bound violation (`6012`/`6013`), and paused keeper block (`6005`).
+- **Verification Commands After Final Source Edits:**
+  - `cargo test -p vida_managed`: **3 passed, 0 failed** (`pack_roundtrip_and_order_bytes`, `perp_price_and_amount_bounds`, `keeper_delegation_guards_and_owner_override`).
+  - `cargo build-sbf`: **exit 0** (`target/deploy/vida_managed.so`, `132K`).
+  - `npm run test:p4`: **1 passed, 0 failed, 0 skipped** (`scripts/p4-managed-program.test.ts` on Surfpool `1.9.0`).
+  - `npm run test:surfpool`: **8 passed, 0 failed, 0 skipped** (`S2.1`–`S2.8` on Surfpool `1.9.0`).
+  - `npm run typecheck`: **exit 0**; `npm test`: **40 passed, 0 failed, 0 skipped**; `npm run build`: **exit 0** (`next@15.5.12`).
+- **What This Does NOT Claim:** Surfpool simulation, local fixture admin onboarding (`SetTraderCapabilitiesDelegated`), local deployer upgrade authority, and synthetic `fakeUsdc` remain local `SIMULATED` controls. Deployed Devnet/Testnet P0/P2 gates stay **BLOCKED**, `C09` remains **SIMULATED**, and P4.2 off-chain keeper runtime integration + Jupiter refreshed-quote `min_out_amount` / external delta classification / multi-process locking remain open per `docs/P4_HANDOFF.md`.
