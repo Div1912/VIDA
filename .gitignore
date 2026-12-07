@@ -1,7 +1,5 @@
 node_modules/
 .local/
-prompts/
 .agents/
-tests/
-scripts/
-docs/
+.env
+.env.*

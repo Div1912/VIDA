@@ -52,6 +52,11 @@
 ## Documentation
 
 - [Product Specification](VIDA_PRODUCT.md)
+- [Domain & Execution Contracts](docs/DOMAIN_AND_EXECUTION.md)
+- [Build Phases & Gates](docs/BUILD_PHASES.md)
+- [Capability Matrix](docs/CAPABILITY_MATRIX.md)
+- [Project Status](docs/STATUS.md) & [Evidence Register](docs/EVIDENCE.md)
+- [Decisions Register](docs/DECISIONS.md)
 
 ---
 
