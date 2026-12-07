@@ -41,6 +41,24 @@ export interface SubmittedTxResult {
   readonly feeLamports: bigint;
 }
 
+export class ConfirmedTransactionFailureError extends Error {
+  constructor(
+    readonly signature: string,
+    readonly slot: bigint,
+    readonly txErr: unknown,
+  ) {
+    super(`Transaction ${signature} confirmed with execution failure at slot ${slot.toString()}: ${JSON.stringify(txErr)}`);
+    this.name = 'ConfirmedTransactionFailureError';
+  }
+}
+
+export interface SignatureConfirmationStatus {
+  readonly found: boolean;
+  readonly slot?: bigint;
+  readonly confirmationStatus?: string;
+  readonly err?: unknown;
+}
+
 export interface ParsedTokenBalanceEntry {
   readonly accountIndex: number;
   readonly mint: string;
@@ -112,6 +130,7 @@ export class LocalSolanaTransport {
   async broadcastAndConfirm(
     wireBase64: string,
     expectedSignature?: string,
+    options?: { maxConfirmPolls?: number },
   ): Promise<SubmittedTxResult> {
     const submittedSig = await this.rpc
       .sendTransaction(wireBase64 as Parameters<ReturnType<typeof createSolanaRpc>['sendTransaction']>[0], {
@@ -120,13 +139,19 @@ export class LocalSolanaTransport {
       })
       .send();
 
+    const envPolls =
+      process.env.VIDA_CONFIRM_MAX_POLLS !== undefined
+        ? Number(process.env.VIDA_CONFIRM_MAX_POLLS)
+        : undefined;
+    const maxPolls = options?.maxConfirmPolls ?? envPolls ?? 40;
+
     let slot = 0n;
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < maxPolls; i++) {
       const res = await this.rpc.getSignatureStatuses([submittedSig]).send();
       const st = res.value[0];
       if (st && (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized')) {
         if (st.err) {
-          throw new Error(`Transaction ${submittedSig} failed: ${JSON.stringify(st.err)}`);
+          throw new ConfirmedTransactionFailureError(submittedSig, st.slot, st.err);
         }
         slot = st.slot;
         break;
@@ -276,6 +301,35 @@ export class LocalSolanaTransport {
       this.rawRpcCall('getSlot', [{ commitment: 'processed' }]),
     )) as number;
     return BigInt(slot);
+  }
+
+  async getBlockHeight(): Promise<bigint> {
+    const bh = (await this.readWithRetry(() =>
+      this.rawRpcCall('getBlockHeight', [{ commitment: 'confirmed' }]),
+    )) as number;
+    return BigInt(bh);
+  }
+
+  async getSignatureConfirmationStatus(signature: string): Promise<SignatureConfirmationStatus> {
+    const res = (await this.readWithRetry(() =>
+      this.rawRpcCall('getSignatureStatuses', [[signature], { searchTransactionHistory: true }]),
+    )) as {
+      value: ({
+        slot: number;
+        confirmationStatus?: string | null;
+        err: unknown;
+      } | null)[];
+    };
+    const st = res?.value?.[0];
+    if (!st) {
+      return { found: false };
+    }
+    return {
+      found: true,
+      slot: BigInt(st.slot),
+      confirmationStatus: st.confirmationStatus ?? undefined,
+      err: st.err ?? undefined,
+    };
   }
 
   async timeTravelSlots(slotsDelta: bigint): Promise<bigint> {

@@ -5,9 +5,27 @@ import type {
   OperationRecord,
   PersistedLegReceipt,
   PersistedStrategyRecord,
+  PreparedActionBinding,
   StrategyPolicy,
   WithdrawalRecord,
 } from '../domain/types.js';
+
+export interface StoredAuthChallenge {
+  readonly nonce: string;
+  readonly address: string;
+  readonly message: string;
+  readonly issuedAtMs: number;
+  readonly expiresAtMs: number;
+  readonly consumedAtMs: number | null;
+}
+
+export interface StoredAuthSession {
+  readonly tokenHash: string;
+  readonly address: string;
+  readonly issuedAtMs: number;
+  readonly expiresAtMs: number;
+  readonly revokedAtMs: number | null;
+}
 import type { AuthoritativeAccountState, CapabilityStatus } from '../domain/service.js';
 
 function jsonStringifyBigInt(value: unknown): string {
@@ -31,6 +49,8 @@ function jsonParseBigInt<T>(raw: string): T {
  */
 export class VidaSqliteStore {
   readonly db: DatabaseSync;
+  private txDepth = 0;
+  private savepointSeq = 0;
 
   constructor(readonly dbPath: string) {
     if (dbPath !== ':memory:') {
@@ -107,22 +127,72 @@ export class VidaSqliteStore {
         payload_json TEXT NOT NULL,
         recorded_at_ms INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS prepared_action_bindings (
+        operation_id TEXT NOT NULL,
+        leg TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        prepared_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (operation_id, leg)
+      );
+
+      CREATE TABLE IF NOT EXISTS auth_challenges (
+        nonce TEXT PRIMARY KEY,
+        address TEXT NOT NULL,
+        message TEXT NOT NULL,
+        issued_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        consumed_at_ms INTEGER
+      );
+
+      CREATE TABLE IF NOT EXISTS auth_sessions (
+        token_hash TEXT PRIMARY KEY,
+        address TEXT NOT NULL,
+        issued_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        revoked_at_ms INTEGER
+      );
     `);
   }
 
   runInTransaction<T>(fn: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
+    if (this.txDepth === 0) {
+      this.db.exec('BEGIN IMMEDIATE');
+      this.txDepth = 1;
+      try {
+        const result = fn();
+        this.db.exec('COMMIT');
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
+      } finally {
+        this.txDepth = 0;
+      }
+    }
+
+    this.savepointSeq += 1;
+    const sp = `sp_${this.savepointSeq}`;
+    this.db.exec(`SAVEPOINT ${sp}`);
+    this.txDepth += 1;
     try {
       const result = fn();
-      this.db.exec('COMMIT');
+      this.db.exec(`RELEASE SAVEPOINT ${sp}`);
       return result;
     } catch (err) {
       try {
-        this.db.exec('ROLLBACK');
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
       } catch {
-        // ignore rollback error
+        // ignore savepoint rollback error
       }
       throw err;
+    } finally {
+      this.txDepth -= 1;
     }
   }
 
@@ -336,6 +406,117 @@ export class VidaSqliteStore {
       payload: jsonParseBigInt(r.payload_json),
       recordedAtMs: r.recorded_at_ms,
     }));
+  }
+
+  savePreparedActionBinding(binding: PreparedActionBinding): void {
+    this.db
+      .prepare(
+        'INSERT INTO prepared_action_bindings (operation_id, leg, payload_json, prepared_at_ms) VALUES (?, ?, ?, ?) ON CONFLICT(operation_id, leg) DO UPDATE SET payload_json = excluded.payload_json, prepared_at_ms = excluded.prepared_at_ms',
+      )
+      .run(
+        binding.operationId,
+        binding.leg,
+        jsonStringifyBigInt(binding),
+        binding.preparedAtMs,
+      );
+  }
+
+  loadPreparedActionBinding(
+    operationId: string,
+    leg: PreparedActionBinding['leg'],
+  ): PreparedActionBinding | undefined {
+    const row = this.db
+      .prepare('SELECT payload_json FROM prepared_action_bindings WHERE operation_id = ? AND leg = ?')
+      .get(operationId, leg) as { payload_json: string } | undefined;
+    return row ? jsonParseBigInt<PreparedActionBinding>(row.payload_json) : undefined;
+  }
+
+  saveAuthChallenge(challenge: StoredAuthChallenge): void {
+    this.db
+      .prepare(
+        'INSERT INTO auth_challenges (nonce, address, message, issued_at_ms, expires_at_ms, consumed_at_ms) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        challenge.nonce,
+        challenge.address,
+        challenge.message,
+        challenge.issuedAtMs,
+        challenge.expiresAtMs,
+        challenge.consumedAtMs,
+      );
+  }
+
+  loadAuthChallenge(nonce: string): StoredAuthChallenge | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM auth_challenges WHERE nonce = ?')
+      .get(nonce) as
+      | {
+          nonce: string;
+          address: string;
+          message: string;
+          issued_at_ms: number;
+          expires_at_ms: number;
+          consumed_at_ms: number | null;
+        }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      nonce: row.nonce,
+      address: row.address,
+      message: row.message,
+      issuedAtMs: row.issued_at_ms,
+      expiresAtMs: row.expires_at_ms,
+      consumedAtMs: row.consumed_at_ms,
+    };
+  }
+
+  consumeAuthChallengeOnce(nonce: string, consumedAtMs: number): boolean {
+    const info = this.db
+      .prepare('UPDATE auth_challenges SET consumed_at_ms = ? WHERE nonce = ? AND consumed_at_ms IS NULL')
+      .run(consumedAtMs, nonce);
+    return Number(info.changes) > 0;
+  }
+
+  saveAuthSession(session: StoredAuthSession): void {
+    this.db
+      .prepare(
+        'INSERT INTO auth_sessions (token_hash, address, issued_at_ms, expires_at_ms, revoked_at_ms) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run(
+        session.tokenHash,
+        session.address,
+        session.issuedAtMs,
+        session.expiresAtMs,
+        session.revokedAtMs,
+      );
+  }
+
+  loadAuthSession(tokenHash: string): StoredAuthSession | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM auth_sessions WHERE token_hash = ?')
+      .get(tokenHash) as
+      | {
+          token_hash: string;
+          address: string;
+          issued_at_ms: number;
+          expires_at_ms: number;
+          revoked_at_ms: number | null;
+        }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      tokenHash: row.token_hash,
+      address: row.address,
+      issuedAtMs: row.issued_at_ms,
+      expiresAtMs: row.expires_at_ms,
+      revokedAtMs: row.revoked_at_ms,
+    };
+  }
+
+  revokeAuthSession(tokenHash: string, revokedAtMs: number): void {
+    this.db
+      .prepare('UPDATE auth_sessions SET revoked_at_ms = ? WHERE token_hash = ?')
+      .run(revokedAtMs, tokenHash);
   }
 
   close(): void {

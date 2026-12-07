@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import {
   address,
   generateKeyPairSigner,
@@ -21,7 +23,7 @@ import {
   PHOENIX_SOL_LOT_SIZE_ATOMS,
 } from '../src/adapters/phoenix-perp.js';
 import { LocalSolanaTransport } from '../src/adapters/rpc.js';
-import { OperationCoordinator } from '../src/domain/coordinator.js';
+import { DomainConflictError, OperationCoordinator } from '../src/domain/coordinator.js';
 import { StrategyApplicationService, projectUiLabel } from '../src/domain/service.js';
 import type { StrategyPolicy } from '../src/domain/types.js';
 import { runP2LocalVerticalSlice } from '../src/execution/p2-local-slice.js';
@@ -372,9 +374,20 @@ test('S2.4 — Complete P3 runtime: onboard non-fixture user wallet, sign unsign
     });
 
     const openState = (await runtime1.getDashboardState(userKp.address)) as {
-      strategies: { strategyId: string; lifecycle: string; attributedSpotAtoms: string; signedPerpBaseLots: string }[];
+      strategies: {
+        strategyId: string;
+        lifecycle: string;
+        plannedPerpCollateralAtomic: string;
+        contributedPerpCollateralAtomic: string;
+        perpDepositFakeUsdcAtomic: string;
+        attributedSpotAtoms: string;
+        signedPerpBaseLots: string;
+      }[];
     };
     assert.equal(openState.strategies[0].lifecycle, 'OPEN');
+    assert.equal(openState.strategies[0].plannedPerpCollateralAtomic, '15000000');
+    assert.equal(openState.strategies[0].contributedPerpCollateralAtomic, '15000000');
+    assert.equal(openState.strategies[0].perpDepositFakeUsdcAtomic, '15000000'); // exact 15, NOT 30
     assert.ok(BigInt(openState.strategies[0].attributedSpotAtoms) > 0n);
     assert.ok(BigInt(openState.strategies[0].signedPerpBaseLots) < 0n);
 
@@ -513,6 +526,489 @@ test('S2.4 — Complete P3 runtime: onboard non-fixture user wallet, sign unsign
       rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     } catch {
       // ignore transient Windows file lock on temp dir cleanup
+    }
+  }
+});
+
+test('S2.5 — Pre-existing unrelated Phoenix collateral isolation, 50% partial close, full close, partial EXACT_NET & ALL withdrawal', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vida-p3-s25-'));
+  const dbPath = join(dir, 'vida-s25.sqlite');
+
+  try {
+    const rt = new VidaTradeRuntime({ dbPath, rpcUrl: RPC_URL });
+    const userKp = await generateKeyPairSigner();
+
+    const signUnsigned = async (unsignedTxBase64: string): Promise<string> => {
+      const unsignedBytes = new Uint8Array(Buffer.from(unsignedTxBase64, 'base64'));
+      const decoded = getTransactionDecoder().decode(unsignedBytes);
+      const signedTx = await signTransaction([userKp.keyPair], decoded);
+      return Buffer.from(getTransactionEncoder().encode(signedTx)).toString('base64');
+    };
+
+    await rt.onboardWalletAndOptionalTestFaucet({
+      userAddress: userKp.address,
+      seedFixtureBalances: true,
+      seedMainnetUsdcAtomic: 25_000_000n,
+      seedFakeUsdcAtomic: 50_000_000n,
+    });
+
+    // Seed 20 fakeUsdc pre-existing UNRELATED collateral directly in Phoenix BEFORE any VIDA strategy
+    const preUnrelatedAmount = 20_000_000n;
+    const prepUnrelated = await rt.phoenix.prepareUnsignedDepositCollateral({
+      userAddress: userKp.address,
+      amountAtoms: preUnrelatedAmount,
+    });
+    const signedUnrelated = await signUnsigned(prepUnrelated.wireBase64);
+    await rt.transport.broadcastAndConfirm(signedUnrelated);
+    const preTrader = await rt.phoenix.resolveUserTraderInfo(userKp.address);
+    assert.equal(preTrader.quoteLotCollateral, preUnrelatedAmount);
+
+    // Enter a strategy using 6.00 USDC spot (~0.04 SOL -> 4 lots so 50% partial close = 2 lots!) + 15.00 fakeUsdc margin
+    const preview = await rt.previewStrategyPlan({
+      userAddress: userKp.address,
+      spotUsdcAtomic: 6_000_000n,
+      perpCollateralFakeUsdcAtomic: 15_000_000n,
+      slippageBps: 150n,
+      scenarioFundingBps: 15n,
+      userInstructionText: 'S2.5 unrelated collateral + partial close + partial withdraw',
+    });
+    assert.equal(preview.projectionPreview.status, 'ALLOW');
+
+    const enterProj = await rt.authorizeOperation({
+      userAddress: userKp.address,
+      clientKey: `s2_5_enter_${preview.quoteId}`,
+      operationType: 'ENTER_PAIR',
+      requestedNotionalQuoteAtomic: 6_000_000n,
+      expectedFundingBps: 15n,
+      requestedSlippageBps: 150n,
+      userInstructionText: 'S2.5 entry',
+      quoteId: preview.quoteId,
+      quoteExpiresAtMs: preview.expiresAtMs,
+      perpDepositFakeUsdcAtomic: 15_000_000n,
+    });
+    const enterOpId = enterProj.operation!.operationId;
+    const stratId = `strat_${enterOpId}`;
+
+    const depPrep = await rt.prepareLegTransaction({
+      operationId: enterOpId,
+      leg: 'deposit',
+      userAddress: userKp.address,
+      depositAmountFakeUsdcAtomic: 15_000_000n,
+      strategyId: stratId,
+    });
+    await rt.submitSignedLeg({
+      operationId: enterOpId,
+      leg: 'deposit',
+      userAddress: userKp.address,
+      signedTxBase64: await signUnsigned(depPrep.unsignedTxBase64),
+      strategyId: stratId,
+    });
+
+    const spotPrep = await rt.prepareLegTransaction({
+      operationId: enterOpId,
+      leg: 'spot',
+      userAddress: userKp.address,
+      strategyId: stratId,
+    });
+    await rt.submitSignedLeg({
+      operationId: enterOpId,
+      leg: 'spot',
+      userAddress: userKp.address,
+      signedTxBase64: await signUnsigned(spotPrep.unsignedTxBase64),
+      quoteId: spotPrep.quoteId,
+      strategyId: stratId,
+    });
+
+    const perpPrep = await rt.prepareLegTransaction({
+      operationId: enterOpId,
+      leg: 'perp',
+      userAddress: userKp.address,
+      strategyId: stratId,
+    });
+    await rt.submitSignedLeg({
+      operationId: enterOpId,
+      leg: 'perp',
+      userAddress: userKp.address,
+      signedTxBase64: await signUnsigned(perpPrep.unsignedTxBase64),
+      strategyId: stratId,
+    });
+
+    const openSnap = rt.store.loadStrategies(userKp.address)[0];
+    assert.equal(openSnap.lifecycle, 'OPEN');
+    assert.equal(openSnap.unrelatedVenueCollateralBeforeAtomic, 20_000_000n);
+    assert.equal(openSnap.contributedPerpCollateralAtomic, 15_000_000n);
+    assert.equal(openSnap.perpDepositFakeUsdcAtomic, 15_000_000n);
+
+    const absShortLots = -openSnap.signedPerpBaseLots;
+    assert.ok(absShortLots >= 2n, `Expected >=2 lots for 50% partial close, got ${absShortLots}`);
+
+    // 50% Partial Close
+    const halfLots = absShortLots / 2n;
+    const partialExitProj = await rt.authorizeOperation({
+      userAddress: userKp.address,
+      clientKey: `s2_5_partial_exit_${stratId}`,
+      operationType: 'EXIT_PAIR',
+      requestedNotionalQuoteAtomic: 6_000_000n,
+      expectedFundingBps: -10n,
+      requestedSlippageBps: 150n,
+      userInstructionText: '50% partial exit',
+      strategyId: stratId,
+      closeBaseLots: halfLots,
+    });
+    const partOpId = partialExitProj.operation!.operationId;
+    const prepPartPerp = await rt.prepareLegTransaction({
+      operationId: partOpId,
+      leg: 'perp',
+      userAddress: userKp.address,
+      strategyId: stratId,
+    });
+    await rt.submitSignedLeg({
+      operationId: partOpId,
+      leg: 'perp',
+      userAddress: userKp.address,
+      signedTxBase64: await signUnsigned(prepPartPerp.unsignedTxBase64),
+      strategyId: stratId,
+    });
+    const prepPartSpot = await rt.prepareLegTransaction({
+      operationId: partOpId,
+      leg: 'spot',
+      userAddress: userKp.address,
+      strategyId: stratId,
+    });
+    await rt.submitSignedLeg({
+      operationId: partOpId,
+      leg: 'spot',
+      userAddress: userKp.address,
+      signedTxBase64: await signUnsigned(prepPartSpot.unsignedTxBase64),
+      quoteId: prepPartSpot.quoteId,
+      strategyId: stratId,
+    });
+
+    const afterPartialStrat = rt.store.loadStrategies(userKp.address)[0];
+    assert.equal(afterPartialStrat.lifecycle, 'OPEN'); // still OPEN!
+    assert.equal(afterPartialStrat.signedPerpBaseLots, -(absShortLots - halfLots));
+    assert.ok(afterPartialStrat.attributedSpotAtoms > 0n);
+
+    // Full close remaining 50%
+    const finalExitProj = await rt.authorizeOperation({
+      userAddress: userKp.address,
+      clientKey: `s2_5_final_exit_${stratId}`,
+      operationType: 'EXIT_PAIR',
+      requestedNotionalQuoteAtomic: 6_000_000n,
+      expectedFundingBps: -10n,
+      requestedSlippageBps: 150n,
+      userInstructionText: 'Final 50% exit to flat',
+      strategyId: stratId,
+    });
+    const finalExitOpId = finalExitProj.operation!.operationId;
+    const prepFinalPerp = await rt.prepareLegTransaction({
+      operationId: finalExitOpId,
+      leg: 'perp',
+      userAddress: userKp.address,
+      strategyId: stratId,
+    });
+    await rt.submitSignedLeg({
+      operationId: finalExitOpId,
+      leg: 'perp',
+      userAddress: userKp.address,
+      signedTxBase64: await signUnsigned(prepFinalPerp.unsignedTxBase64),
+      strategyId: stratId,
+    });
+    const prepFinalSpot = await rt.prepareLegTransaction({
+      operationId: finalExitOpId,
+      leg: 'spot',
+      userAddress: userKp.address,
+      strategyId: stratId,
+    });
+    await rt.submitSignedLeg({
+      operationId: finalExitOpId,
+      leg: 'spot',
+      userAddress: userKp.address,
+      signedTxBase64: await signUnsigned(prepFinalSpot.unsignedTxBase64),
+      quoteId: prepFinalSpot.quoteId,
+      strategyId: stratId,
+    });
+
+    const closedStrat = rt.store.loadStrategies(userKp.address)[0];
+    assert.equal(closedStrat.lifecycle, 'CLOSED');
+    const postExitTrader = await rt.phoenix.resolveUserTraderInfo(userKp.address);
+    const totalAttr = closedStrat.attributableRemainingCollateralAtomic;
+    assert.equal(postExitTrader.quoteLotCollateral, preUnrelatedAmount + totalAttr);
+
+    // Over-withdrawal touching pre-existing 20 fakeUsdc unrelated collateral MUST REJECT
+    await assert.rejects(
+      () =>
+        rt.authorizeOperation({
+          userAddress: userKp.address,
+          clientKey: `s2_5_wd_excess_${stratId}`,
+          operationType: 'WITHDRAW',
+          requestedNotionalQuoteAtomic: preUnrelatedAmount + totalAttr,
+          expectedFundingBps: 0n,
+          requestedSlippageBps: 0n,
+          userInstructionText: 'Should block withdrawing unrelated collateral',
+          strategyId: stratId,
+        }),
+      (err: unknown) =>
+        err instanceof DomainConflictError && err.code === 'EXCEEDS_ATTRIBUTABLE_STRATEGY_COLLATERAL',
+    );
+
+    await rt.advanceLocalCooldownSlots();
+
+    // Partial EXACT_NET withdrawal (5.00 fakeUsdc)
+    const partialWdAmt = 5_000_000n;
+    const wdPartProj = await rt.authorizeOperation({
+      userAddress: userKp.address,
+      clientKey: `s2_5_wd_part_${stratId}`,
+      operationType: 'WITHDRAW',
+      requestedNotionalQuoteAtomic: partialWdAmt,
+      expectedFundingBps: 0n,
+      requestedSlippageBps: 0n,
+      userInstructionText: 'Partial 5 fakeUsdc withdrawal',
+      strategyId: stratId,
+      withdrawMode: 'EXACT_NET',
+    });
+    const wdPartOpId = wdPartProj.operation!.operationId;
+    const prepWdPart = await rt.prepareLegTransaction({
+      operationId: wdPartOpId,
+      leg: 'withdraw',
+      userAddress: userKp.address,
+      withdrawAmountFakeUsdcAtomic: partialWdAmt,
+      strategyId: stratId,
+    });
+    const resWdPart = (await rt.submitSignedLeg({
+      operationId: wdPartOpId,
+      leg: 'withdraw',
+      userAddress: userKp.address,
+      signedTxBase64: await signUnsigned(prepWdPart.unsignedTxBase64),
+      withdrawAmountFakeUsdcAtomic: partialWdAmt,
+      strategyId: stratId,
+    })) as { withdrawal: { stage: string; deliveredQuoteAtomic: string; settlementBreakdown: { remainingWithdrawalObligationAtomic: string; unrelatedVenueCollateralAtomic: string } } };
+    assert.equal(resWdPart.withdrawal.stage, 'WAITING_VENUE');
+    assert.equal(resWdPart.withdrawal.deliveredQuoteAtomic, partialWdAmt.toString());
+    assert.equal(
+      resWdPart.withdrawal.settlementBreakdown.remainingWithdrawalObligationAtomic,
+      (totalAttr - partialWdAmt).toString(),
+    );
+    assert.equal(
+      resWdPart.withdrawal.settlementBreakdown.unrelatedVenueCollateralAtomic,
+      preUnrelatedAmount.toString(),
+    );
+
+    // Remaining ALL withdrawal
+    const remainingAttr = totalAttr - partialWdAmt;
+    const wdAllProj = await rt.authorizeOperation({
+      userAddress: userKp.address,
+      clientKey: `s2_5_wd_all_${stratId}`,
+      operationType: 'WITHDRAW',
+      requestedNotionalQuoteAtomic: remainingAttr,
+      expectedFundingBps: 0n,
+      requestedSlippageBps: 0n,
+      userInstructionText: 'Final remaining withdrawal',
+      strategyId: stratId,
+      withdrawMode: 'ALL',
+    });
+    const wdAllOpId = wdAllProj.operation!.operationId;
+    const prepWdAll = await rt.prepareLegTransaction({
+      operationId: wdAllOpId,
+      leg: 'withdraw',
+      userAddress: userKp.address,
+      withdrawAmountFakeUsdcAtomic: remainingAttr,
+      strategyId: stratId,
+    });
+    const resWdAll = (await rt.submitSignedLeg({
+      operationId: wdAllOpId,
+      leg: 'withdraw',
+      userAddress: userKp.address,
+      signedTxBase64: await signUnsigned(prepWdAll.unsignedTxBase64),
+      withdrawAmountFakeUsdcAtomic: remainingAttr,
+      strategyId: stratId,
+    })) as { withdrawal: { stage: string; deliveredQuoteAtomic: string } };
+    assert.equal(resWdAll.withdrawal.stage, 'PAID');
+    assert.equal(resWdAll.withdrawal.deliveredQuoteAtomic, totalAttr.toString());
+
+    // Pre-existing 20 fakeUsdc unrelated collateral MUST remain untouched on-chain inside Phoenix Trader
+    const finalTrader = await rt.phoenix.resolveUserTraderInfo(userKp.address);
+    assert.equal(finalTrader.quoteLotCollateral, preUnrelatedAmount);
+    rt.store.close();
+  } finally {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    } catch {
+      // ignore transient Windows file lock
+    }
+  }
+});
+
+test('S2.6 — Genuine child-process restart after perp broadcast timeout blocks unwind/retry and reconciles confirmed fill without duplicate orders', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vida-p3-s26-'));
+  const dbPath = join(dir, 'vida-s26.sqlite');
+
+  try {
+    const rtInit = new VidaTradeRuntime({ dbPath, rpcUrl: RPC_URL });
+    const userKp = await generateKeyPairSigner();
+
+    const signUnsigned = async (unsignedTxBase64: string): Promise<string> => {
+      const unsignedBytes = new Uint8Array(Buffer.from(unsignedTxBase64, 'base64'));
+      const decoded = getTransactionDecoder().decode(unsignedBytes);
+      const signedTx = await signTransaction([userKp.keyPair], decoded);
+      return Buffer.from(getTransactionEncoder().encode(signedTx)).toString('base64');
+    };
+
+    await rtInit.onboardWalletAndOptionalTestFaucet({
+      userAddress: userKp.address,
+      seedFixtureBalances: true,
+      seedMainnetUsdcAtomic: 20_000_000n,
+      seedFakeUsdcAtomic: 30_000_000n,
+    });
+
+    const preview = await rtInit.previewStrategyPlan({
+      userAddress: userKp.address,
+      spotUsdcAtomic: 5_000_000n,
+      perpCollateralFakeUsdcAtomic: 15_000_000n,
+      slippageBps: 150n,
+      scenarioFundingBps: 15n,
+      userInstructionText: 'S2.6 process restart timeout test',
+    });
+
+    const enterProj = await rtInit.authorizeOperation({
+      userAddress: userKp.address,
+      clientKey: `s2_6_enter_${preview.quoteId}`,
+      operationType: 'ENTER_PAIR',
+      requestedNotionalQuoteAtomic: 5_000_000n,
+      expectedFundingBps: 15n,
+      requestedSlippageBps: 150n,
+      userInstructionText: 'S2.6 entry',
+      quoteId: preview.quoteId,
+      quoteExpiresAtMs: preview.expiresAtMs,
+      perpDepositFakeUsdcAtomic: 15_000_000n,
+    });
+    const enterOpId = enterProj.operation!.operationId;
+    const stratId = `strat_${enterOpId}`;
+
+    const prepDep = await rtInit.prepareLegTransaction({
+      operationId: enterOpId,
+      leg: 'deposit',
+      userAddress: userKp.address,
+      depositAmountFakeUsdcAtomic: 15_000_000n,
+      strategyId: stratId,
+    });
+    await rtInit.submitSignedLeg({
+      operationId: enterOpId,
+      leg: 'deposit',
+      userAddress: userKp.address,
+      signedTxBase64: await signUnsigned(prepDep.unsignedTxBase64),
+      strategyId: stratId,
+    });
+
+    const prepSpot = await rtInit.prepareLegTransaction({
+      operationId: enterOpId,
+      leg: 'spot',
+      userAddress: userKp.address,
+      strategyId: stratId,
+    });
+    await rtInit.submitSignedLeg({
+      operationId: enterOpId,
+      leg: 'spot',
+      userAddress: userKp.address,
+      signedTxBase64: await signUnsigned(prepSpot.unsignedTxBase64),
+      quoteId: prepSpot.quoteId,
+      strategyId: stratId,
+    });
+
+    const prepPerp = await rtInit.prepareLegTransaction({
+      operationId: enterOpId,
+      leg: 'perp',
+      userAddress: userKp.address,
+      strategyId: stratId,
+    });
+    const signedPerpB64 = await signUnsigned(prepPerp.unsignedTxBase64);
+    const expectedLots = BigInt(prepPerp.summary.shortBaseLots ?? '0');
+    rtInit.store.close();
+
+    // Child Process 1: submits real perp tx with VIDA_CONFIRM_MAX_POLLS=0 (simulates immediate post-broadcast timeout / process death)
+    const worker1Path = join(dir, 'worker1-timeout.mts');
+    const tradeServiceUrl = pathToFileURL(join(process.cwd(), 'src/runtime/trade-service.ts')).href;
+    const coordinatorUrl = pathToFileURL(join(process.cwd(), 'src/domain/coordinator.ts')).href;
+    writeFileSync(
+      worker1Path,
+      `import { VidaTradeRuntime } from ${JSON.stringify(tradeServiceUrl)};
+(async () => {
+  const rt = new VidaTradeRuntime({ dbPath: ${JSON.stringify(dbPath)}, rpcUrl: ${JSON.stringify(RPC_URL)} });
+  try {
+    await rt.submitSignedLeg({
+      operationId: ${JSON.stringify(enterOpId)},
+      leg: 'perp',
+      userAddress: ${JSON.stringify(userKp.address)},
+      signedTxBase64: ${JSON.stringify(signedPerpB64)},
+      strategyId: ${JSON.stringify(stratId)},
+    });
+    console.error('Expected timeout error in worker1');
+    process.exit(2);
+  } catch (err) {
+    console.log('WORKER1_TIMEOUT_CAPTURED:', err instanceof Error ? err.message : String(err));
+  } finally {
+    rt.store.close();
+  }
+})();
+`,
+    );
+    const out1 = execFileSync(process.execPath, ['--import', 'tsx', worker1Path], {
+      env: { ...process.env, VIDA_CONFIRM_MAX_POLLS: '0' },
+      encoding: 'utf8',
+    });
+    assert.ok(out1.includes('WORKER1_TIMEOUT_CAPTURED'), out1);
+
+    // Wait 1.5s for Surfpool to confirm the broadcasted perp tx in the background
+    await new Promise((r) => setTimeout(r, 1500));
+
+    // Child Process 2: brand-new server process booting on same SQLite DB after restart
+    const worker2Path = join(dir, 'worker2-restart.mts');
+    writeFileSync(
+      worker2Path,
+      `import assert from 'node:assert/strict';
+import { VidaTradeRuntime } from ${JSON.stringify(tradeServiceUrl)};
+import { DomainConflictError } from ${JSON.stringify(coordinatorUrl)};
+
+(async () => {
+  const rt = new VidaTradeRuntime({ dbPath: ${JSON.stringify(dbPath)}, rpcUrl: ${JSON.stringify(RPC_URL)} });
+  try {
+    // 1) Before reconciliation, unwind AND replacement perp MUST BOTH be blocked
+    await assert.rejects(
+      () => rt.prepareLegTransaction({ operationId: ${JSON.stringify(enterOpId)}, leg: 'recovery_spot', userAddress: ${JSON.stringify(userKp.address)} }),
+      (err: unknown) => err instanceof DomainConflictError && err.code === 'RECONCILIATION_REQUIRED_BEFORE_RECOVERY',
+    );
+    await assert.rejects(
+      () => rt.prepareLegTransaction({ operationId: ${JSON.stringify(enterOpId)}, leg: 'perp', userAddress: ${JSON.stringify(userKp.address)} }),
+      (err: unknown) => err instanceof DomainConflictError && err.code === 'RECONCILIATION_REQUIRED_BEFORE_RECOVERY',
+    );
+
+    // 2) Reconcile discovers the confirmed perp tx on Surfpool & opens strategy without duplicating order!
+    const rec = (await rt.reconcileInflightOperation({
+      operationId: ${JSON.stringify(enterOpId)},
+      userAddress: ${JSON.stringify(userKp.address)},
+    })) as { resolved: boolean; resolution: string; operation: { lifecycle: string; perpTxLifecycle: string }; strategy: { lifecycle: string; signedPerpBaseLots: string } };
+    assert.equal(rec.resolved, true);
+    assert.equal(rec.resolution, 'CONFIRMED_ON_CHAIN');
+    assert.equal(rec.operation.lifecycle, 'SUCCEEDED');
+    assert.equal(rec.operation.perpTxLifecycle, 'CONFIRMED');
+    assert.equal(rec.strategy.lifecycle, 'OPEN');
+    assert.equal(rec.strategy.signedPerpBaseLots, ${JSON.stringify((-expectedLots).toString())});
+    console.log('WORKER2_RECONCILED_OK');
+  } finally {
+    rt.store.close();
+  }
+})();
+`,
+    );
+    const out2 = execFileSync(process.execPath, ['--import', 'tsx', worker2Path], {
+      encoding: 'utf8',
+    });
+    assert.ok(out2.includes('WORKER2_RECONCILED_OK'), out2);
+  } finally {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    } catch {
+      // ignore transient Windows file lock
     }
   }
 });

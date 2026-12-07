@@ -2,7 +2,12 @@
 
 import { getWallets } from '@wallet-standard/app';
 import type { IdentifierString, Wallet, WalletAccount } from '@wallet-standard/base';
-import { SolanaSignTransaction, type SolanaSignTransactionFeature } from '@solana/wallet-standard-features';
+import {
+  SolanaSignMessage,
+  SolanaSignTransaction,
+  type SolanaSignMessageFeature,
+  type SolanaSignTransactionFeature,
+} from '@solana/wallet-standard-features';
 
 export interface DiscoveredSolanaWallet {
   readonly name: string;
@@ -168,6 +173,43 @@ export async function signUnsignedTxWithBrowserWallet(params: {
     throw new BrowserWalletError(
       'SIGN_REJECTED',
       err instanceof Error ? err.message : 'User rejected transaction signature in browser wallet',
+    );
+  }
+}
+
+/**
+ * Request an Ed25519 off-chain signature over an ownership challenge via `solana:signMessage`.
+ */
+export async function signMessageWithBrowserWallet(params: {
+  connected: ConnectedBrowserWallet;
+  message: string;
+}): Promise<{ signatureBase64: string }> {
+  const feature = params.connected.wallet.features[SolanaSignMessage] as
+    | SolanaSignMessageFeature[typeof SolanaSignMessage]
+    | undefined;
+  if (!feature) {
+    throw new BrowserWalletError(
+      'UNSUPPORTED_WALLET',
+      `${params.connected.walletName} lacks solana:signMessage for ownership challenge`,
+    );
+  }
+  const msgBytes = new TextEncoder().encode(params.message);
+  try {
+    const outputs = await feature.signMessage({
+      account: params.connected.account,
+      message: msgBytes,
+    });
+    if (!outputs || outputs.length === 0 || !outputs[0].signature) {
+      throw new BrowserWalletError('SIGN_REJECTED', 'Wallet returned empty message signature');
+    }
+    return {
+      signatureBase64: uint8ArrayToBase64(outputs[0].signature),
+    };
+  } catch (err) {
+    if (err instanceof BrowserWalletError) throw err;
+    throw new BrowserWalletError(
+      'SIGN_REJECTED',
+      err instanceof Error ? err.message : 'User rejected ownership challenge signature',
     );
   }
 }

@@ -1,27 +1,31 @@
 # VIDA status
 
 **Updated:** 2026-12-07  
-**Active Gate:** P1 **PASSED** (`19/19` preserved + `12/12` P2/P3 safety regressions = `31/31` offline); Scoped P3 Local Trade App **SIMULATED (LOCAL SURFPOOL PASS; DEPLOYED P0/P2 REMAIN BLOCKED)**
+**Active Gate:** P1 **PASSED** (`19/19` preserved + `16/16` P2/P3 safety & auth regressions = `35/35` offline); Scoped P3 Local Trade App **SIMULATED (LOCAL SURFPOOL + PLAYWRIGHT E2E PASS; DEPLOYED P0/P2 REMAIN BLOCKED)**
 
 ## Summary of Current State
 
-- **Execution Safety Hardening (`src/domain/{types,coordinator,service}.ts`, `src/adapters/solana-tx-verify.ts`, `src/persistence/sqlite-store.ts`):**
-  - `OperationCoordinator.reconcileTerminal`: rejects missing/false `postconditionsVerified`, requires per-leg confirmations/signatures/receipts on `ENTER_PAIR`/`EXIT_PAIR`, blocks `CANCELED` with settled/in-flight legs, and retains `reservedQuoteAtomic` + blocks replacement entries when `FAILED` leaves partial first-leg effects.
-  - `StrategyApplicationService`: removed caller fallbacks to `routeCapabilityStatus` and `decisionInput.policy`; binds ownership, authenticated actor, route, policy, environment, quote, and revision; revalidates before signing/broadcast (`revalidateBeforeExecution`); verifies prepared unsigned message bytes + canonical Ed25519 signature (`verifyAndRecordSignedLeg`).
-  - `VidaSqliteStore` (`node:sqlite`): ACID storage (`.local/vida-trade.sqlite`) recovers incomplete operations, reservations, receipts, and strategies across restarts without regenerating operation IDs.
-- **Next.js Trade Terminal & Wallet Standard (`app/`, `components/`, `src/runtime/trade-service.ts`, `src/wallet/browser-wallet-standard.ts`):**
-  - Built 7-screen Trade UI (`next@15.5.12`, `react@19.3.1`, `tailwindcss@4.3.5`, `@wallet-standard/app@1.1.1`) displaying `LOCAL TEST ENVIRONMENT`, `DEPLOYED P0/P2: BLOCKED`, live Phoenix orderbook (`$149.5 / $150.5`, `UNAVAILABLE_LOCAL_FIXTURE` funding), separate mints (`SOL`, `EPjFW...` USDC, `CN3tY...` `fakeUsdc`), unsigned user transactions (`feePayer === user`), non-fixture user wallet onboarding on local Phoenix, and complete strategy collateral withdrawal (`ReconciledSettlementBreakdown`, keeping `CLOSED` vs `PAID` distinct).
+- **Collateral Attribution & Single-Strategy Isolation (`src/domain/types.ts`, `src/runtime/trade-service.ts`, `src/persistence/sqlite-store.ts`):**
+  - Strictly separated `plannedPerpCollateralAtomic`, `contributedPerpCollateralAtomic` (starts at `0n`; never initialized from request), `unrelatedVenueCollateralBeforeAtomic`, `withdrawnStrategyCollateralAtomic`, `attributableRemainingCollateralAtomic`, and `realizedPerpPnlAtomic`.
+  - Deposit receipts deduplicate via SQLite `ledger_events` inside nested-safe savepoint transactions (`15 fakeUsdc` stays `15`, never `30`); pre-existing unrelated Phoenix collateral is protected on withdrawal; one active strategy per trader account is enforced (`409 ACTIVE_STRATEGY_ISOLATION_REQUIRED`).
+- **Safe Recovery & Real Process-Restart Reconciliation (`src/runtime/trade-service.ts`, `src/adapters/rpc.ts`, `app/api/operations/reconcile/route.ts`):**
+  - Separated `WALLET_REJECTED_PRE_SUBMIT`, `CONFIRMED_TX_FAILURE`, `UNKNOWN_TX_OUTCOME`, and `PARTIAL_EXECUTION`.
+  - Any in-flight/unknown leg blocks unwind or replacement perp (`409 RECONCILIATION_REQUIRED_BEFORE_RECOVERY`) across process restarts until `reconcileInflightOperation` inspects on-chain confirmation status and blockheight expiry (`getSignatureStatuses` / `getBlockHeight`).
+- **Wallet-Signed Challenge Auth & Strict Action Binding (`src/runtime/auth.ts`, `app/api/auth/*`, `app/api/**`, `src/wallet/browser-wallet-standard.ts`):**
+  - Added single-use nonce/expiry Ed25519 `solana:signMessage` ownership challenges issuing SQLite-backed `HttpOnly` `vida_session` / Bearer tokens; removed request-body `userAddress` trust across all mutation routes; persisted/re-verified `prepared_action_bindings` + `policyVersion` + cross-account strategy ownership checks.
+- **P3 Trade Features (`components/trade-terminal.tsx`, `src/runtime/trade-service.ts`):**
+  - Added preview capital allocation, SOL reserve, live Phoenix taker fee/basis/gas disclosures, 50% partial & 100% full close (`EXIT_PAIR`), partial (`EXACT_NET`) & full (`ALL`) withdrawal, live mark monitoring, and Playwright desktop (`1440x900`) + mobile (`390x844`) verification.
 
 ## Latest Commands & Results
 
 - `npm run typecheck`: **exit 0**
-- `npm test`: **31 passed, 0 failed, 0 skipped** (`P1.1`–`P1.19` + `P2.1`–`P2.12`)
-- `npm run build`: Next.js production bundle + 7 API routes **built clean**
-- `npm run test:surfpool`: **4 passed, 0 failed** (`S2.1`–`S2.4` on Surfpool `1.9.0`, including non-fixture user wallet full Trade lifecycle + SQLite restart)
-- `npm run test:e2e`: **1 passed (19.2s)** in Chromium (`tests/e2e/trade-ui.spec.ts` using instrumented WebCrypto Ed25519 Wallet Standard signer across blocked/abstain states, wallet rejection + reload recovery, ReduceOnly close, 150-slot withdrawal, mobile `390x844` layout)
-- Antigravity `browser` subagent verified `http://127.0.0.1:3000` (desktop/mobile, zero console errors, honest zero-extension prompt; Surfpool & Next daemons stopped cleanly afterward).
+- `npm test`: **35 passed, 0 failed, 0 skipped** (`P1.1`–`P1.19`, `P2.1`–`P2.12`, `P3.1`–`P3.4`)
+- `npm run build`: **exit 0** (Next.js `15.5.12` + 10 App Router API handlers)
+- `npm run test:surfpool`: **6 passed, 0 failed, 0 skipped** (`S2.1`–`S2.6`, including `S2.5` unrelated collateral + partial close/withdraw and `S2.6` real child-process restart timeout recovery)
+- `npm run test:e2e`: **1 passed (23.0s)** in Chromium (`tests/e2e/trade-ui.spec.ts`)
+- **Phantom v26.44.0 Local Probe:** Verified `bfnaelmomeimhlpmgjnjophhpkkoljpa` loads in isolated Chromium and creates a recovery-phrase wallet; `Developer Settings` exposes `Testnet Mode` (`Devnet`/`Testnet` proxies) + `Auto-Confirm on localhost` without a user-editable custom `http://127.0.0.1:8899` RPC URL setting or headless popup automation, so `C09` remains `SIMULATED`.
 
 ## Blockers & Exact Next Action
 
-- **Limitations / Blockers:** Deployed Devnet/Testnet P0/P2 gates remain **BLOCKED**. No Phantom/Solflare browser extension is installed in this environment, so `C09` remains `SIMULATED` (verified via instrumented WebCrypto Wallet Standard signer).
-- **Exact Next Implementation Task:** Qualify an actual Phantom/Solflare extension on custom localnet RPC (for C09) or obtain permitted Devnet perp access to unblock P0/P2 deployed gates before starting P4 managed custody vaults.
+- **Limitations / Blockers:** Deployed Devnet/Testnet P0/P2 gates remain **BLOCKED**; `C09` live third-party extension signing against `127.0.0.1:8899` remains `SIMULATED`.
+- **Exact Next Implementation Task:** Obtain permitted Devnet perp qualification or manual headed Phantom signing test against a permitted network before starting P4 managed custody vaults.

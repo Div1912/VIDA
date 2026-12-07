@@ -205,12 +205,17 @@ export class OperationCoordinator {
   }
 
   hasUnresolvedUnknownExposure(accountId: string): boolean {
+    const isUncertain = (s?: OperationRecord['txLifecycle']) =>
+      s === 'UNKNOWN' || s === 'SUBMITTED' || s === 'OBSERVED';
     for (const op of this.operationsById.values()) {
       if (
         op.accountId === accountId &&
-        (op.txLifecycle === 'UNKNOWN' ||
-          op.spotTxLifecycle === 'UNKNOWN' ||
-          op.perpTxLifecycle === 'UNKNOWN' ||
+        (isUncertain(op.txLifecycle) ||
+          isUncertain(op.spotTxLifecycle) ||
+          isUncertain(op.perpTxLifecycle) ||
+          isUncertain(op.depositTxLifecycle) ||
+          isUncertain(op.withdrawTxLifecycle) ||
+          isUncertain(op.recoveryTxLifecycle) ||
           op.hasUnresolvedEffects)
       ) {
         return true;
@@ -272,6 +277,7 @@ export class OperationCoordinator {
       idempotencyKey: idemKey,
       ownerId: intent.ownerId,
       accountId: intent.accountId,
+      strategyId: intent.strategyId,
       operationType: intent.operationType,
       routeId: intent.routeId ?? 'unspecified',
       environment: intent.environment ?? 'ISOLATED_SIMULATION',
@@ -280,6 +286,10 @@ export class OperationCoordinator {
       accountRevision: decision.accountRevision,
       policyVersion: decision.policyVersion,
       reservedQuoteAtomic: intent.reservedQuoteAtomic,
+      boundAmountAtomic: intent.boundAmountAtomic ?? intent.reservedQuoteAtomic,
+      targetCloseBaseLots: intent.targetCloseBaseLots,
+      targetCloseSpotAtoms: intent.targetCloseSpotAtoms,
+      requestedWithdrawMode: intent.requestedWithdrawMode,
       quoteId: intent.quoteId,
       quoteExpiresAtMs: intent.quoteExpiresAtMs,
       maxSlippageBps: intent.maxSlippageBps,
@@ -350,7 +360,7 @@ export class OperationCoordinator {
    */
   markLegSigned(
     operationId: string,
-    leg: 'spot' | 'perp',
+    leg: 'spot' | 'perp' | 'deposit' | 'withdraw' | 'recovery_spot',
     signature: string,
   ): OperationRecord {
     const op = this.operationsById.get(operationId);
@@ -360,8 +370,17 @@ export class OperationCoordinator {
     }
     if (leg === 'spot') {
       op.spotTxSignature = signature;
-    } else {
+    } else if (leg === 'perp') {
       op.perpTxSignature = signature;
+    } else if (leg === 'deposit') {
+      op.depositTxSignature = signature;
+      op.txSignature = signature;
+    } else if (leg === 'withdraw') {
+      op.withdrawTxSignature = signature;
+      op.txSignature = signature;
+    } else {
+      op.recoveryTxSignature = signature;
+      op.txSignature = signature;
     }
     op.updatedAtMs = Date.now();
     this.persistOperation(op);
@@ -373,32 +392,89 @@ export class OperationCoordinator {
    */
   markLegSubmitted(
     operationId: string,
-    leg: 'spot' | 'perp',
+    leg: 'spot' | 'perp' | 'deposit' | 'withdraw' | 'recovery_spot',
     txLifecycle: OperationRecord['txLifecycle'],
   ): OperationRecord {
     const op = this.operationsById.get(operationId);
     if (!op) throw new Error(`Unknown operation ${operationId}`);
     if (leg === 'spot') {
       op.spotTxLifecycle = txLifecycle;
-    } else {
+    } else if (leg === 'perp') {
       op.perpTxLifecycle = txLifecycle;
+    } else if (leg === 'deposit') {
+      op.depositTxLifecycle = txLifecycle;
+    } else if (leg === 'withdraw') {
+      op.withdrawTxLifecycle = txLifecycle;
+      op.txLifecycle = txLifecycle;
+    } else {
+      op.recoveryTxLifecycle = txLifecycle;
     }
-    if (txLifecycle === 'UNKNOWN') {
+    const isInFlight = (s?: OperationRecord['txLifecycle']) =>
+      s === 'SUBMITTED' || s === 'OBSERVED' || s === 'UNKNOWN';
+    const anyLegUnknown =
+      op.depositTxLifecycle === 'UNKNOWN' ||
+      op.spotTxLifecycle === 'UNKNOWN' ||
+      op.perpTxLifecycle === 'UNKNOWN' ||
+      op.withdrawTxLifecycle === 'UNKNOWN' ||
+      op.recoveryTxLifecycle === 'UNKNOWN';
+
+    if (txLifecycle === 'UNKNOWN' || anyLegUnknown) {
       op.lifecycle = 'RECONCILING';
       op.txLifecycle = 'UNKNOWN';
       op.hasUnresolvedEffects = true;
+      op.failureClassification = 'UNKNOWN_TX_OUTCOME';
     } else {
       if (op.lifecycle === 'READY') {
         op.lifecycle = 'RUNNING';
-        op.txLifecycle = 'SUBMITTED';
       }
+      const anyLegInFlight =
+        isInFlight(op.depositTxLifecycle) ||
+        isInFlight(op.spotTxLifecycle) ||
+        isInFlight(op.perpTxLifecycle) ||
+        isInFlight(op.withdrawTxLifecycle) ||
+        isInFlight(op.recoveryTxLifecycle);
       const spotConfirmed =
         op.spotTxLifecycle === 'CONFIRMED' || op.spotTxLifecycle === 'FINALIZED';
       const perpConfirmed =
         op.perpTxLifecycle === 'CONFIRMED' || op.perpTxLifecycle === 'FINALIZED';
-      if (spotConfirmed && perpConfirmed && op.lifecycle !== 'RECONCILING') {
+      const withdrawConfirmed =
+        op.withdrawTxLifecycle === 'CONFIRMED' || op.withdrawTxLifecycle === 'FINALIZED';
+      const recoveryConfirmed =
+        op.recoveryTxLifecycle === 'CONFIRMED' || op.recoveryTxLifecycle === 'FINALIZED';
+
+      if (anyLegInFlight) {
+        op.txLifecycle = 'SUBMITTED';
+      } else if (
+        op.lifecycle !== 'RECONCILING' &&
+        ((op.operationType === 'WITHDRAW' && withdrawConfirmed) ||
+          ((op.operationType === 'ENTER_PAIR' || op.operationType === 'EXIT_PAIR') &&
+            spotConfirmed &&
+            perpConfirmed) ||
+          recoveryConfirmed)
+      ) {
         op.txLifecycle = 'CONFIRMED';
+      } else if (txLifecycle === 'CONFIRMED' || txLifecycle === 'FINALIZED') {
+        // Intermediate leg (e.g. deposit, spot before perp, or perp before spot on exit) finished cleanly
+        op.txLifecycle = 'NOT_SUBMITTED';
+      } else {
+        op.txLifecycle = txLifecycle;
       }
+    }
+    op.updatedAtMs = Date.now();
+    this.persistOperation(op);
+    return op;
+  }
+
+  setFailureClassification(
+    operationId: string,
+    classification: OperationRecord['failureClassification'],
+    errorCode?: string,
+  ): OperationRecord {
+    const op = this.operationsById.get(operationId);
+    if (!op) throw new Error(`Unknown operation ${operationId}`);
+    op.failureClassification = classification;
+    if (errorCode !== undefined) {
+      op.lastErrorCode = errorCode;
     }
     op.updatedAtMs = Date.now();
     this.persistOperation(op);
@@ -449,6 +525,7 @@ export class OperationCoordinator {
     op.lifecycle = 'RECONCILING';
     op.txLifecycle = 'UNKNOWN';
     op.hasUnresolvedEffects = true;
+    op.failureClassification = 'UNKNOWN_TX_OUTCOME';
     op.lastErrorCode = errorCode;
     op.updatedAtMs = Date.now();
     this.persistOperation(op);
@@ -539,7 +616,16 @@ export class OperationCoordinator {
       op.spotTxLifecycle === 'UNKNOWN' ||
       op.perpTxLifecycle === 'SUBMITTED' ||
       op.perpTxLifecycle === 'OBSERVED' ||
-      op.perpTxLifecycle === 'UNKNOWN';
+      op.perpTxLifecycle === 'UNKNOWN' ||
+      op.depositTxLifecycle === 'SUBMITTED' ||
+      op.depositTxLifecycle === 'OBSERVED' ||
+      op.depositTxLifecycle === 'UNKNOWN' ||
+      op.withdrawTxLifecycle === 'SUBMITTED' ||
+      op.withdrawTxLifecycle === 'OBSERVED' ||
+      op.withdrawTxLifecycle === 'UNKNOWN' ||
+      op.recoveryTxLifecycle === 'SUBMITTED' ||
+      op.recoveryTxLifecycle === 'OBSERVED' ||
+      op.recoveryTxLifecycle === 'UNKNOWN';
 
     if (outcome === 'SUCCEEDED') {
       const hasConfirm = txLifecycle === 'CONFIRMED' || txLifecycle === 'FINALIZED';

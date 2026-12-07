@@ -60,10 +60,14 @@ export interface ServiceActionRequest {
   readonly clientKey: string;
   readonly authenticatedActorId?: string;
   readonly ownerId: string;
+  readonly strategyId?: string;
   readonly routeId?: string;
   readonly canonicalPayloadHash: string;
   readonly operationType: 'ENTER_PAIR' | 'EXIT_PAIR' | 'WITHDRAW';
   readonly routeCapabilityStatus?: CapabilityStatus;
+  readonly targetCloseBaseLots?: bigint;
+  readonly targetCloseSpotAtoms?: bigint;
+  readonly requestedWithdrawMode?: 'EXACT_NET' | 'ALL';
   readonly decisionInput: DecisionInput;
 }
 
@@ -140,15 +144,21 @@ export function projectWithdrawalStatus(w: WithdrawalRecord): {
  */
 export class StrategyApplicationService {
   private readonly executionContext: ExecutionContext;
+  private readonly requireAuthenticatedActor: boolean;
   private readonly store?: VidaSqliteStore;
   private readonly authoritativeAccounts = new Map<string, AuthoritativeAccountState>();
   private readonly trustedCapabilities = new Map<string, CapabilityStatus>();
 
   constructor(
     readonly coordinator = new OperationCoordinator(),
-    options?: { executionContext?: ExecutionContext; store?: VidaSqliteStore },
+    options?: {
+      executionContext?: ExecutionContext;
+      store?: VidaSqliteStore;
+      requireAuthenticatedActor?: boolean;
+    },
   ) {
     this.executionContext = options?.executionContext ?? 'LIVE_OR_TESTNET';
+    this.requireAuthenticatedActor = options?.requireAuthenticatedActor ?? false;
     this.store = options?.store;
     if (this.store) {
       for (const [acctId, state] of this.store.loadAllAccountStates()) {
@@ -203,6 +213,26 @@ export class StrategyApplicationService {
         allowedNextActions: ['SYNC_AUTHORITATIVE_ACCOUNT_STATE'],
         retryClassification: 'RECONCILE_FIRST',
         reasonCodes: ['MISSING_AUTHORITATIVE_STATE'],
+      };
+    }
+
+    if (this.requireAuthenticatedActor && !req.authenticatedActorId) {
+      const unauthBlocked = evaluateStrategyDecision({
+        ...req.decisionInput,
+        policy: authSnapshot.policy,
+        operationType: req.operationType,
+        authorityState: 'UNPROVEN',
+      });
+      return {
+        httpStatus: 401,
+        businessStatus: 'BLOCKED',
+        submitted: false,
+        uiLabel: 'BLOCKED',
+        decision: unauthBlocked,
+        operation: null,
+        allowedNextActions: ['SIGN_WALLET_AUTH_CHALLENGE'],
+        retryClassification: 'NEW_APPROVAL',
+        reasonCodes: ['UNAUTHENTICATED_ACTOR'],
       };
     }
 
@@ -349,6 +379,7 @@ export class StrategyApplicationService {
         clientKey: req.clientKey,
         ownerId: authSnapshot.ownerId,
         accountId: effectiveDecisionInput.accountId,
+        strategyId: req.strategyId,
         operationType: req.operationType,
         routeId: req.routeId!,
         environment: authSnapshot.environment,
@@ -357,6 +388,7 @@ export class StrategyApplicationService {
           req.operationType === 'ENTER_PAIR'
             ? effectiveDecisionInput.requestedNotionalQuoteAtomic
             : 0n,
+        boundAmountAtomic: effectiveDecisionInput.requestedNotionalQuoteAtomic,
         authoritativeAvailableQuoteAtomic:
           req.operationType === 'WITHDRAW'
             ? availableForOp
@@ -364,6 +396,9 @@ export class StrategyApplicationService {
         quoteId: req.decisionInput.quoteId,
         quoteExpiresAtMs: req.decisionInput.quoteExpiresAtMs,
         maxSlippageBps: effectiveDecisionInput.requestedSlippageBps,
+        targetCloseBaseLots: req.targetCloseBaseLots,
+        targetCloseSpotAtoms: req.targetCloseSpotAtoms,
+        requestedWithdrawMode: req.requestedWithdrawMode,
       });
 
       const uiLabel = projectUiLabel(op);
@@ -466,6 +501,31 @@ export class StrategyApplicationService {
         `Account revision changed from ${op.accountRevision} to ${authSnapshot.accountRevision}`,
       );
     }
+    if (authSnapshot.policy.policyVersion !== op.policyVersion) {
+      throw new DomainConflictError(
+        'STALE_POLICY_VERSION',
+        `Policy version changed from ${op.policyVersion} to ${authSnapshot.policy.policyVersion}`,
+      );
+    }
+    if (
+      op.operationType === 'ENTER_PAIR' &&
+      op.reservedQuoteAtomic > authSnapshot.policy.maxNotionalQuoteAtomic
+    ) {
+      throw new DomainConflictError(
+        'EXCEEDS_POLICY_MAX_NOTIONAL',
+        `Operation notional ${op.reservedQuoteAtomic.toString()} exceeds authoritative policy max ${authSnapshot.policy.maxNotionalQuoteAtomic.toString()}`,
+      );
+    }
+    if (
+      op.operationType !== 'WITHDRAW' &&
+      op.maxSlippageBps !== undefined &&
+      op.maxSlippageBps > authSnapshot.policy.maxSlippageBps
+    ) {
+      throw new DomainConflictError(
+        'EXCEEDS_MAX_SLIPPAGE',
+        `Operation slippage ${op.maxSlippageBps.toString()} exceeds authoritative policy max ${authSnapshot.policy.maxSlippageBps.toString()}`,
+      );
+    }
     if (authSnapshot.environment !== op.environment) {
       throw new DomainConflictError(
         'ENVIRONMENT_MISMATCH',
@@ -541,10 +601,7 @@ export class StrategyApplicationService {
       expectedOwner: op.ownerId,
       expectedSubmittedSignature: params.submittedSignature,
     });
-    const updated =
-      leg === 'spot' || leg === 'perp'
-        ? this.coordinator.markLegSigned(operationId, leg, verified.signature)
-        : this.coordinator.markSigned(operationId, verified.signature);
+    const updated = this.coordinator.markLegSigned(operationId, leg, verified.signature);
     return {
       operation: updated,
       signature: verified.signature,
@@ -558,7 +615,7 @@ export class StrategyApplicationService {
 
   markLegSigned(
     operationId: string,
-    leg: 'spot' | 'perp',
+    leg: 'spot' | 'perp' | 'deposit' | 'withdraw' | 'recovery_spot',
     signature: string,
   ): OperationRecord {
     return this.coordinator.markLegSigned(operationId, leg, signature);
@@ -566,7 +623,7 @@ export class StrategyApplicationService {
 
   markLegSubmitted(
     operationId: string,
-    leg: 'spot' | 'perp',
+    leg: 'spot' | 'perp' | 'deposit' | 'withdraw' | 'recovery_spot',
     txLifecycle: OperationRecord['txLifecycle'],
   ): OperationRecord {
     return this.coordinator.markLegSubmitted(operationId, leg, txLifecycle);

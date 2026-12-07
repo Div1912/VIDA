@@ -19,6 +19,7 @@ import { Badge, Button, Card, CardContent, CardHeader, Input } from './ui/primit
 import {
   connectStandardWallet,
   disconnectStandardWallet,
+  signMessageWithBrowserWallet,
   signUnsignedTxWithBrowserWallet,
   subscribeSolanaWallets,
   type ConnectedBrowserWallet,
@@ -42,6 +43,11 @@ interface DashboardState {
     deployedDevnetP0P2Status: string;
     notice: string;
     mints: { nativeSol: string; jupiterUsdc: string; phoenixFakeUsdc: string };
+  };
+  authSession?: {
+    authenticated: boolean;
+    address: string | null;
+    expiresAtMs?: number;
   };
   currentSlot: string;
   phoenixMarket: {
@@ -98,7 +104,13 @@ interface DashboardState {
     exitOperationId?: string;
     lifecycle: string;
     openingSpotUsdcAtomic: string;
+    plannedPerpCollateralAtomic?: string;
+    contributedPerpCollateralAtomic?: string;
     perpDepositFakeUsdcAtomic: string;
+    unrelatedVenueCollateralBeforeAtomic?: string;
+    withdrawnStrategyCollateralAtomic?: string;
+    attributableRemainingCollateralAtomic?: string;
+    realizedPerpPnlAtomic?: string;
     attributedSpotAtoms: string;
     signedPerpBaseLots: string;
     signedPerpBaseAtoms: string;
@@ -114,10 +126,21 @@ interface DashboardState {
     fundingSettledAtomic: string | null;
     fundingCompleteness: string;
     userInstructionText: string;
+    liveMonitoring?: {
+      markPriceUsd: number | null;
+      spotMarkValueUsd: number | null;
+      perpAbsNotionalUsd: number | null;
+      hedgeRatioBps: number;
+      effectiveLeverageX: number | null;
+      unrelatedVenueCollateralAtomic: string;
+      attributableStrategyCollateralAtomic: string;
+      marginStatusNote: string;
+    };
   }>;
   operations: Array<{
     operationId: string;
     clientKey: string;
+    strategyId?: string;
     operationType: string;
     lifecycle: string;
     txLifecycle: string;
@@ -125,6 +148,9 @@ interface DashboardState {
     perpTxLifecycle: string;
     uiLabel: string;
     reservedQuoteAtomic: string;
+    boundAmountAtomic?: string;
+    targetCloseBaseLots?: string;
+    failureClassification?: string;
     decisionHash: string;
     accountRevision: number;
     spotTxSignature?: string;
@@ -152,6 +178,7 @@ interface DashboardState {
     strategyId?: string;
     destination: string;
     assetMint?: string;
+    mode?: 'EXACT_NET' | 'ALL';
     requestedQuoteAtomic: string;
     deliveredQuoteAtomic: string;
     stage: string;
@@ -161,7 +188,11 @@ interface DashboardState {
     projection: { stage: string; isPaid: boolean; outstandingQuoteAtomic: string };
     settlementBreakdown?: {
       openingSpotUsdcAtomic: string;
+      plannedPerpCollateralAtomic?: string;
       openingPerpCollateralAtomic: string;
+      unrelatedVenueCollateralAtomic?: string;
+      attributableRemainingCollateralAtomic?: string;
+      cumulativeWithdrawnStrategyCollateralAtomic?: string;
       openingAllocationNote: string;
       spotExitProceedsUsdcAtomic: string;
       spotNetUsdcPnlAtomic: string;
@@ -196,6 +227,27 @@ interface PreviewData {
   residualBaseAtoms: string;
   perpCollateralDepositFakeUsdcAtomic: string;
   slippageBps: string;
+  capitalAllocation?: {
+    spotUsdcAtomic: string;
+    plannedPerpFakeUsdcAtomic: string;
+    walletUsdcAvailableAtomic: string;
+    walletFakeUsdcAvailableAtomic: string;
+    walletSolBalanceLamports: string;
+    requiredSolReserveLamports: string;
+    hasSufficientSolReserve: boolean;
+    hasActiveConflictingStrategy: boolean;
+    activeConflictingStrategyId: string | null;
+  };
+  costAndFundingEstimates?: {
+    estimatedNetworkFeeLamports: string;
+    temporaryWsolAtaRentLamports: string;
+    phoenixTakerFeeBps: number;
+    impliedSpotPriceUsd: number | null;
+    phoenixBestBidUsd: number | null;
+    spotPerpBasisBps: number | null;
+    settledFundingRateStatus: string;
+    marginScheduleStatus: string;
+  };
   fundingInputLabel: string;
   fundingCompleteness: string;
   projectionPreview: {
@@ -244,6 +296,7 @@ export default function TradeTerminal() {
   const [discoveredWallets, setDiscoveredWallets] = useState<DiscoveredSolanaWallet[]>([]);
   const [connected, setConnected] = useState<ConnectedBrowserWallet | null>(null);
   const connectedRef = useRef<ConnectedBrowserWallet | null>(null);
+  const refreshSeqRef = useRef(0);
   const [dash, setDash] = useState<DashboardState | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
@@ -262,6 +315,9 @@ export default function TradeTerminal() {
   const [activeEntryOpId, setActiveEntryOpId] = useState<string | null>(null);
   const [activeExitOpId, setActiveExitOpId] = useState<string | null>(null);
   const [withdrawOpId, setWithdrawOpId] = useState<string | null>(null);
+  const [closeMode, setCloseMode] = useState<'FULL' | 'HALF'>('FULL');
+  const [withdrawMode, setWithdrawMode] = useState<'ALL' | 'EXACT_NET'>('ALL');
+  const [partialWithdrawInput, setPartialWithdrawInput] = useState('5.00');
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   useEffect(() => {
@@ -276,13 +332,16 @@ export default function TradeTerminal() {
   }, []);
 
   const refreshState = useCallback(async (walletAddr?: string) => {
+    const seq = ++refreshSeqRef.current;
     const q = walletAddr ? `?wallet=${encodeURIComponent(walletAddr)}` : '';
     const res = await fetch(`/api/state${q}`, { cache: 'no-store' });
     const data = (await res.json()) as DashboardState & { error?: string };
     if (!res.ok) {
       throw new Error(data.error ?? 'Failed to fetch state');
     }
-    setDash(data);
+    if (seq === refreshSeqRef.current) {
+      setDash(data);
+    }
     return data;
   }, []);
 
@@ -363,16 +422,52 @@ export default function TradeTerminal() {
     }
   };
 
+  const authenticateConnectedWallet = async (c: ConnectedBrowserWallet) => {
+    const chalRes = await fetch('/api/auth/challenge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ address: c.address }),
+    });
+    const chal = (await chalRes.json()) as {
+      nonce?: string;
+      message?: string;
+      error?: string;
+    };
+    if (!chalRes.ok || !chal.nonce || !chal.message) {
+      throw new Error(chal.error ?? 'Failed to issue wallet auth challenge');
+    }
+
+    const signed = await signMessageWithBrowserWallet({
+      connected: c,
+      message: chal.message,
+    });
+    const verRes = await fetch('/api/auth/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        address: c.address,
+        nonce: chal.nonce,
+        signatureBase64: signed.signatureBase64,
+      }),
+    });
+    const ver = (await verRes.json()) as { authenticatedAddress?: string; error?: string };
+    if (!verRes.ok || !ver.authenticatedAddress) {
+      throw new Error(ver.error ?? 'Wallet ownership challenge verification failed');
+    }
+  };
+
   const handleConnect = (w: DiscoveredSolanaWallet) =>
-    runTask(`Connecting ${w.name}`, async () => {
+    runTask(`Connecting & authenticating ${w.name}`, async () => {
       const c = await connectStandardWallet(w.wallet);
+      await authenticateConnectedWallet(c);
       connectedRef.current = c;
       setConnected(c);
-      setBannerInfo(`Connected ${w.name}: ${c.address}`);
+      setBannerInfo(`Connected & signature-authenticated ${w.name}: ${c.address}`);
     });
 
   const handleDisconnect = () =>
     runTask('Disconnecting wallet', async () => {
+      await fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
       if (connectedRef.current) await disconnectStandardWallet(connectedRef.current.wallet);
       connectedRef.current = null;
       setConnected(null);
@@ -543,9 +638,19 @@ export default function TradeTerminal() {
       );
     });
 
-  const handleAuthorizeExit = () =>
+  const handleAuthorizeExit = (modeOverride?: 'FULL' | 'HALF') =>
     runTask('Authorizing EXIT_PAIR', async () => {
       if (!connected || !activeStrategy) throw new Error('No open strategy to close');
+      const totalShortLots =
+        BigInt(activeStrategy.signedPerpBaseLots) < 0n
+          ? -BigInt(activeStrategy.signedPerpBaseLots)
+          : 0n;
+      const effectiveMode = modeOverride ?? closeMode;
+      const requestedCloseLots =
+        effectiveMode === 'HALF' && totalShortLots >= 2n
+          ? (totalShortLots / 2n).toString()
+          : totalShortLots.toString();
+
       const res = await fetch('/api/operations/authorize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -556,8 +661,9 @@ export default function TradeTerminal() {
           requestedNotionalQuoteAtomic: activeStrategy.openingSpotUsdcAtomic,
           expectedFundingBps: '-10',
           requestedSlippageBps: slippageBps,
-          userInstructionText: `Close strategy ${activeStrategy.strategyId}`,
+          userInstructionText: `${effectiveMode === 'HALF' ? 'Partial' : 'Full'} close strategy ${activeStrategy.strategyId} (${requestedCloseLots} lots)`,
           strategyId: activeStrategy.strategyId,
+          closeBaseLots: requestedCloseLots,
         }),
       });
       const json = (await res.json()) as {
@@ -569,12 +675,22 @@ export default function TradeTerminal() {
         throw new Error(json.error ?? json.reasonCodes?.join(', ') ?? 'Exit authorization blocked');
       }
       setActiveExitOpId(json.operation.operationId);
-      setBannerInfo(`Exit operation ${json.operation.operationId} authorized`);
+      setBannerInfo(`Exit operation ${json.operation.operationId} authorized (${requestedCloseLots} of ${totalShortLots.toString()} lots)`);
     });
 
-  const handleAuthorizeWithdraw = () =>
+  const handleAuthorizeWithdraw = (modeOverride?: 'ALL' | 'EXACT_NET') =>
     runTask('Authorizing strategy collateral withdrawal', async () => {
-      if (!connected || !activeWithdraw) throw new Error('No closed withdrawal ready');
+      if (!connected || !activeWithdraw) throw new Error('No withdrawal entitlement ready');
+      const effectiveMode = modeOverride ?? withdrawMode;
+      const remainingAttr = activeStrategy?.attributableRemainingCollateralAtomic
+        ? BigInt(activeStrategy.attributableRemainingCollateralAtomic)
+        : BigInt(activeWithdraw.requestedQuoteAtomic) - BigInt(activeWithdraw.deliveredQuoteAtomic);
+      const parsedPartial = Number(partialWithdrawInput);
+      const requestedAmountAtomic =
+        effectiveMode === 'EXACT_NET' && Number.isFinite(parsedPartial) && parsedPartial > 0
+          ? BigInt(Math.round(parsedPartial * 1_000_000)).toString()
+          : remainingAttr.toString();
+
       const res = await fetch('/api/operations/authorize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -582,11 +698,12 @@ export default function TradeTerminal() {
           userAddress: connected.address,
           clientKey: `ui_wd_${activeWithdraw.withdrawalId}_${Date.now()}`,
           operationType: 'WITHDRAW',
-          requestedNotionalQuoteAtomic: activeWithdraw.requestedQuoteAtomic,
+          requestedNotionalQuoteAtomic: requestedAmountAtomic,
           expectedFundingBps: '0',
           requestedSlippageBps: '0',
-          userInstructionText: `Withdraw strategy collateral ${activeWithdraw.withdrawalId}`,
+          userInstructionText: `Withdraw (${effectiveMode}) strategy collateral ${activeWithdraw.withdrawalId}`,
           strategyId: activeWithdraw.strategyId,
+          withdrawMode: effectiveMode,
         }),
       });
       const json = (await res.json()) as {
@@ -599,6 +716,26 @@ export default function TradeTerminal() {
       }
       setWithdrawOpId(json.operation.operationId);
       setBannerInfo(`Withdrawal operation ${json.operation.operationId} ready for signature`);
+    });
+
+  const handleReconcileOperation = (operationId: string) =>
+    runTask(`Reconciling ${operationId} on-chain`, async () => {
+      if (!connected) throw new Error('Connect wallet first');
+      const res = await fetch('/api/operations/reconcile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operationId,
+          userAddress: connected.address,
+        }),
+      });
+      const json = (await res.json()) as {
+        resolution?: string;
+        uiLabel?: string;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(json.error ?? 'Reconciliation request failed');
+      setBannerInfo(`Reconciled ${operationId}: ${json.resolution} (${json.uiLabel ?? ''})`);
     });
 
   const handleTimeTravel = () =>
@@ -678,6 +815,12 @@ export default function TradeTerminal() {
                 </div>
                 <Badge tone="success" data-testid="connected-wallet-badge">
                   {connected?.walletName}: {shortAddr(connected?.address)}
+                </Badge>
+                <Badge
+                  tone={dash?.authSession?.authenticated ? 'success' : 'warning'}
+                  data-testid="auth-session-badge"
+                >
+                  {dash?.authSession?.authenticated ? 'AUTH VERIFIED' : 'AUTH REQUIRED'}
                 </Badge>
               </>
             ) : (
@@ -1045,6 +1188,42 @@ export default function TradeTerminal() {
                     </div>
                   </div>
 
+                  {preview.capitalAllocation && (
+                    <div
+                      data-testid="preview-capital-allocation"
+                      className="grid gap-3 md:grid-cols-3 font-mono-tabular rounded border border-slate-800 bg-[#070b12] p-3"
+                    >
+                      <div>
+                        <div className="text-[10px] text-slate-400">TOTAL CAPITAL ALLOCATION</div>
+                        <div className="mt-1 text-slate-100">
+                          {fmtUnits(preview.capitalAllocation.spotUsdcAtomic, 6, 2)} USDC (Spot) +{' '}
+                          {fmtUnits(preview.capitalAllocation.plannedPerpFakeUsdcAtomic, 6, 2)} fakeUsdc (Planned Margin)
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-slate-400">NATIVE SOL FEE / RENT RESERVE</div>
+                        <div
+                          className={`mt-1 ${
+                            preview.capitalAllocation.hasSufficientSolReserve
+                              ? 'text-emerald-300'
+                              : 'text-rose-300'
+                          }`}
+                        >
+                          {fmtUnits(preview.capitalAllocation.walletSolBalanceLamports, 9, 4)} SOL (Min{' '}
+                          {fmtUnits(preview.capitalAllocation.requiredSolReserveLamports, 9, 4)} SOL)
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-slate-400">ESTIMATED COSTS &amp; BASIS</div>
+                        <div className="mt-1 text-slate-200">
+                          Taker {preview.costAndFundingEstimates?.phoenixTakerFeeBps ?? '—'} bps · Basis{' '}
+                          {preview.costAndFundingEstimates?.spotPerpBasisBps ?? '—'} bps · Gas{' '}
+                          {preview.costAndFundingEstimates?.estimatedNetworkFeeLamports ?? '—'} lamports
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {preview.projectionPreview.reasonCodes.length > 0 && (
                     <div
                       data-testid="preview-reason-codes"
@@ -1197,13 +1376,35 @@ export default function TradeTerminal() {
                     </div>
                   </div>
 
+                  {activeEntryOp.permittedRecoveryActions.includes('RECONCILE_INFLIGHT_OPERATION') && (
+                    <div
+                      data-testid="inflight-reconcile-box"
+                      className="rounded border border-cyan-600/70 bg-cyan-950/50 p-3 space-y-2"
+                    >
+                      <div className="font-semibold text-cyan-200">
+                        In-Flight / Unknown Transaction Outcome ({activeEntryOp.failureClassification ?? activeEntryOp.lastErrorCode})
+                      </div>
+                      <p className="text-[11px] text-cyan-100">
+                        Replacement orders and spot unwind are blocked until on-chain reconciliation verifies whether the submitted transaction confirmed or expired.
+                      </p>
+                      <Button
+                        size="sm"
+                        data-testid="btn-reconcile-inflight"
+                        onClick={() => handleReconcileOperation(activeEntryOp.operationId)}
+                        disabled={!!busy}
+                      >
+                        Reconcile In-Flight Transaction On-Chain
+                      </Button>
+                    </div>
+                  )}
+
                   {activeEntryOp.permittedRecoveryActions.includes('UNWIND_ATTRIBUTED_SPOT_SOL') && (
                     <div
                       data-testid="partial-recovery-box"
                       className="rounded border border-amber-600/70 bg-amber-950/50 p-3 space-y-2"
                     >
                       <div className="font-semibold text-amber-200">
-                        Interrupted Partial Exposure Detected ({activeEntryOp.lastErrorCode})
+                        Interrupted Partial Exposure Detected ({activeEntryOp.failureClassification ?? activeEntryOp.lastErrorCode})
                       </div>
                       <p className="text-[11px] text-amber-100">
                         Spot leg settled {fmtUnits(activeEntryOp.reconciledSpotAtoms, 9, 6)} SOL
@@ -1274,7 +1475,11 @@ export default function TradeTerminal() {
                         {activeStrategy.signedPerpBaseLots} lots ({fmtUnits(activeStrategy.signedPerpBaseAtoms, 9, 2)} SOL)
                       </div>
                       <div className="text-[10px] text-slate-500">
-                        Vault Collateral: {fmtUnits(dash?.wallet?.phoenixTrader.quoteLotCollateral ?? activeStrategy.venueCollateralAfterAtomic, 6, 2)} fakeUsdc
+                        Planned Margin: {fmtUnits(activeStrategy.plannedPerpCollateralAtomic ?? activeStrategy.perpDepositFakeUsdcAtomic, 6, 2)} ·{' '}
+                        Confirmed Contributed: <span data-testid="pos-contributed-collateral">{fmtUnits(activeStrategy.contributedPerpCollateralAtomic ?? activeStrategy.perpDepositFakeUsdcAtomic, 6, 2)}</span> fakeUsdc
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        Attributable: {fmtUnits(activeStrategy.attributableRemainingCollateralAtomic, 6, 2)} · Unrelated Protected: {fmtUnits(activeStrategy.unrelatedVenueCollateralBeforeAtomic, 6, 2)} fakeUsdc
                       </div>
                     </div>
                     <div className="rounded border border-slate-800 bg-[#070b12] p-3">
@@ -1283,24 +1488,26 @@ export default function TradeTerminal() {
                         {activeStrategy.residualBaseAtoms} atoms
                       </div>
                       <div className="text-[10px] text-emerald-300">
-                        Hedge: {activeStrategy.hedgePolicyState} · Margin: {activeStrategy.marginPolicyState}
+                        Hedge: {activeStrategy.hedgePolicyState} ({activeStrategy.liveMonitoring?.hedgeRatioBps ?? '—'} bps) · Margin: {activeStrategy.marginPolicyState}
                       </div>
                     </div>
                     <div className="rounded border border-slate-800 bg-[#070b12] p-3">
-                      <div className="text-[10px] text-slate-400">SETTLED FUNDING</div>
+                      <div className="text-[10px] text-slate-400">SETTLED FUNDING &amp; MARK</div>
                       <div className="mt-1 text-sm text-amber-300" data-testid="pos-funding-incomplete">
                         {activeStrategy.fundingSettledAtomic === null
                           ? 'INCOMPLETE (LOCAL FIXTURE)'
                           : fmtUnits(activeStrategy.fundingSettledAtomic, 6, 4)}
                       </div>
                       <div className="text-[10px] text-slate-500">
-                        Fees so far: {BigInt(activeStrategy.spotFeesLamports) + BigInt(activeStrategy.perpFeesLamports)} lamports
+                        Mark: ${activeStrategy.liveMonitoring?.markPriceUsd?.toFixed(2) ?? '—'} · Fees:{' '}
+                        {BigInt(activeStrategy.spotFeesLamports) + BigInt(activeStrategy.perpFeesLamports)} lamports
                       </div>
                     </div>
                   </div>
                   <p className="text-[11px] text-slate-400">
                     Unrelated native SOL in wallet ({fmtUnits(dash?.wallet?.solBalanceLamports, 9, 4)} SOL total)
-                    is kept strictly separate from strategy-attributed spot inventory ({fmtUnits(activeStrategy.attributedSpotAtoms, 9, 6)} SOL).
+                    and pre-existing unrelated Phoenix collateral ({fmtUnits(activeStrategy.unrelatedVenueCollateralBeforeAtomic, 6, 2)} fakeUsdc)
+                    are kept strictly separate from strategy-attributed inventory ({fmtUnits(activeStrategy.attributedSpotAtoms, 9, 6)} SOL).
                   </p>
                 </>
               )}
@@ -1322,16 +1529,30 @@ export default function TradeTerminal() {
                 {!activeStrategy ? (
                   <p className="text-slate-400">No strategy available to close.</p>
                 ) : (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      data-testid="btn-authorize-exit"
-                      onClick={handleAuthorizeExit}
-                      disabled={activeStrategy.lifecycle !== 'OPEN' || !!busy}
-                    >
-                      Authorize Paired Exit (EXIT_PAIR)
-                    </Button>
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        data-testid="select-close-mode"
+                        className="rounded border border-slate-700 bg-[#070b12] px-2.5 py-1.5 text-xs text-slate-200"
+                        value={closeMode}
+                        onChange={(e) => setCloseMode(e.target.value as 'FULL' | 'HALF')}
+                        disabled={activeStrategy.lifecycle !== 'OPEN' || !!busy}
+                      >
+                        <option value="FULL">100% Full Close ({activeStrategy.signedPerpBaseLots} lots)</option>
+                        {BigInt(activeStrategy.signedPerpBaseLots) <= -2n && (
+                          <option value="HALF">50% Partial Close</option>
+                        )}
+                      </select>
+                      <Button
+                        data-testid="btn-authorize-exit"
+                        onClick={() => handleAuthorizeExit()}
+                        disabled={activeStrategy.lifecycle !== 'OPEN' || !!busy}
+                      >
+                        Authorize {closeMode === 'HALF' ? '50% Partial' : 'Full'} Exit (EXIT_PAIR)
+                      </Button>
+                    </div>
                     {activeExitOp && (
-                      <>
+                      <div className="flex flex-wrap items-center gap-2">
                         <Button
                           size="sm"
                           variant="secondary"
@@ -1361,7 +1582,7 @@ export default function TradeTerminal() {
                         >
                           2. Sell ONLY Attributed Spot SOL ({activeExitOp.spotTxLifecycle})
                         </Button>
-                      </>
+                      </div>
                     )}
                   </div>
                 )}
@@ -1402,7 +1623,8 @@ export default function TradeTerminal() {
                         <span className="text-cyan-300" data-testid="wd-requested-amt">
                           {fmtUnits(activeWithdraw.requestedQuoteAtomic, 6, 4)} fakeUsdc
                         </span>{' '}
-                        (Delivered: {fmtUnits(activeWithdraw.deliveredQuoteAtomic, 6, 4)} fakeUsdc)
+                        (Delivered: {fmtUnits(activeWithdraw.deliveredQuoteAtomic, 6, 4)} fakeUsdc · Unrelated Protected:{' '}
+                        {fmtUnits(activeStrategy?.unrelatedVenueCollateralBeforeAtomic ?? '0', 6, 2)} fakeUsdc)
                       </div>
                       <div>
                         <span className="text-slate-400">Cooldown Unlock Slot: </span>
@@ -1417,40 +1639,63 @@ export default function TradeTerminal() {
                     </div>
 
                     {!activeWithdraw.projection.isPaid && (
-                      <div className="flex flex-wrap gap-2">
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          data-testid="btn-authorize-withdraw"
-                          onClick={handleAuthorizeWithdraw}
-                          disabled={!!busy}
-                        >
-                          1. Authorize Withdrawal
-                        </Button>
-                        {activeWithdrawOp && (
-                          <Button
-                            size="sm"
-                            data-testid="btn-sign-withdraw"
-                            onClick={() =>
-                              signAndSubmitLeg(activeWithdrawOp.operationId, 'withdraw', {
-                                withdrawAmountFakeUsdcAtomic: activeWithdraw.requestedQuoteAtomic,
-                                strategyId: activeWithdraw.strategyId,
-                              })
-                            }
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select
+                            data-testid="select-withdraw-mode"
+                            className="rounded border border-slate-700 bg-[#070b12] px-2.5 py-1.5 text-xs text-slate-200"
+                            value={withdrawMode}
+                            onChange={(e) => setWithdrawMode(e.target.value as 'ALL' | 'EXACT_NET')}
                             disabled={!!busy}
                           >
-                            2. Sign &amp; Submit Withdraw Tx
+                            <option value="ALL">Full Remaining Attributable (ALL)</option>
+                            <option value="EXACT_NET">Partial Amount (EXACT_NET)</option>
+                          </select>
+                          {withdrawMode === 'EXACT_NET' && (
+                            <Input
+                              data-testid="input-partial-withdraw"
+                              className="w-28"
+                              value={partialWithdrawInput}
+                              onChange={(e) => setPartialWithdrawInput(e.target.value)}
+                            />
+                          )}
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid="btn-authorize-withdraw"
+                            onClick={() => handleAuthorizeWithdraw()}
+                            disabled={!!busy}
+                          >
+                            1. Authorize Withdrawal ({withdrawMode})
                           </Button>
-                        )}
-                        <Button
-                          size="sm"
-                          variant="warning"
-                          data-testid="btn-time-travel"
-                          onClick={handleTimeTravel}
-                          disabled={!!busy}
-                        >
-                          Advance 155 Surfpool Slots (Local Test Cheatcode)
-                        </Button>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {activeWithdrawOp && (
+                            <Button
+                              size="sm"
+                              data-testid="btn-sign-withdraw"
+                              onClick={() =>
+                                signAndSubmitLeg(activeWithdrawOp.operationId, 'withdraw', {
+                                  withdrawAmountFakeUsdcAtomic:
+                                    activeWithdrawOp.boundAmountAtomic ?? activeWithdraw.requestedQuoteAtomic,
+                                  strategyId: activeWithdraw.strategyId,
+                                })
+                              }
+                              disabled={!!busy}
+                            >
+                              2. Sign &amp; Submit Withdraw Tx ({fmtUnits(activeWithdrawOp.boundAmountAtomic ?? activeWithdraw.requestedQuoteAtomic, 6, 2)} fakeUsdc)
+                            </Button>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="warning"
+                            data-testid="btn-time-travel"
+                            onClick={handleTimeTravel}
+                            disabled={!!busy}
+                          >
+                            Advance 155 Surfpool Slots (Local Test Cheatcode)
+                          </Button>
+                        </div>
                       </div>
                     )}
 
@@ -1467,8 +1712,9 @@ export default function TradeTerminal() {
                           {fmtUnits(activeWithdraw.settlementBreakdown.openingSpotUsdcAtomic, 6, 6)} Jupiter USDC
                         </div>
                         <div>
-                          • Opening Perp Collateral Allocated:{' '}
+                          • Confirmed Contributed Perp Collateral:{' '}
                           {fmtUnits(activeWithdraw.settlementBreakdown.openingPerpCollateralAtomic, 6, 6)} Phoenix fakeUsdc
+                          {' '}(Planned: {fmtUnits(activeWithdraw.settlementBreakdown.plannedPerpCollateralAtomic ?? activeWithdraw.settlementBreakdown.openingPerpCollateralAtomic, 6, 2)} · Unrelated Protected: {fmtUnits(activeWithdraw.settlementBreakdown.unrelatedVenueCollateralAtomic ?? '0', 6, 2)})
                         </div>
                         <div>
                           • Spot Exit Proceeds:{' '}
@@ -1545,7 +1791,10 @@ export default function TradeTerminal() {
                       Spot Sig: {shortAddr(op.spotTxSignature)} · Perp Sig: {shortAddr(op.perpTxSignature)}
                     </div>
                     {op.lastErrorCode && (
-                      <div className="text-[11px] text-rose-300">Last Error: {op.lastErrorCode}</div>
+                      <div className="text-[11px] text-rose-300">
+                        {op.failureClassification ? `[${op.failureClassification}] ` : ''}
+                        Last Error: {op.lastErrorCode}
+                      </div>
                     )}
                     {op.receipts.length > 0 && (
                       <div className="space-y-0.5 border-t border-slate-800/80 pt-1 text-[10px] text-slate-400">
@@ -1558,6 +1807,16 @@ export default function TradeTerminal() {
                           </div>
                         ))}
                       </div>
+                    )}
+                    {op.permittedRecoveryActions.includes('RECONCILE_INFLIGHT_OPERATION') && (
+                      <Button
+                        size="sm"
+                        data-testid={`btn-activity-reconcile-${op.operationId}`}
+                        onClick={() => handleReconcileOperation(op.operationId)}
+                        disabled={!!busy || !connected}
+                      >
+                        Reconcile In-Flight Transaction On-Chain
+                      </Button>
                     )}
                     {op.permittedRecoveryActions.includes('UNWIND_ATTRIBUTED_SPOT_SOL') && (
                       <Button

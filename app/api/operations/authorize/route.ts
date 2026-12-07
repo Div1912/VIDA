@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { DomainConflictError } from '../../../../src/domain/coordinator.js';
+import { AuthError, requireRequestAuthenticatedActor } from '../../../../src/runtime/auth.js';
 import { getVidaTradeRuntime, serializeBigInts } from '../../../../src/runtime/trade-service.js';
 
 export const dynamic = 'force-dynamic';
@@ -7,7 +8,7 @@ export const dynamic = 'force-dynamic';
 export async function POST(req: NextRequest) {
   try {
     const body = (await req.json()) as {
-      userAddress: string;
+      userAddress?: string;
       clientKey: string;
       operationType: 'ENTER_PAIR' | 'EXIT_PAIR' | 'WITHDRAW';
       requestedNotionalQuoteAtomic: string;
@@ -18,12 +19,15 @@ export async function POST(req: NextRequest) {
       quoteExpiresAtMs?: number;
       strategyId?: string;
       perpDepositFakeUsdcAtomic?: string;
+      closeBaseLots?: string;
+      withdrawMode?: 'EXACT_NET' | 'ALL';
       userPaused?: boolean;
     };
 
     const runtime = getVidaTradeRuntime();
+    const actorAddress = requireRequestAuthenticatedActor(req, runtime.store, body.userAddress);
     const proj = await runtime.authorizeOperation({
-      userAddress: body.userAddress,
+      userAddress: actorAddress,
       clientKey: body.clientKey,
       operationType: body.operationType,
       requestedNotionalQuoteAtomic: BigInt(body.requestedNotionalQuoteAtomic),
@@ -36,16 +40,27 @@ export async function POST(req: NextRequest) {
       perpDepositFakeUsdcAtomic: body.perpDepositFakeUsdcAtomic
         ? BigInt(body.perpDepositFakeUsdcAtomic)
         : undefined,
+      closeBaseLots: body.closeBaseLots ? BigInt(body.closeBaseLots) : undefined,
+      withdrawMode: body.withdrawMode,
       userPaused: body.userPaused,
     });
 
     return NextResponse.json(serializeBigInts(proj), { status: proj.httpStatus });
   } catch (err) {
-    const status = err instanceof DomainConflictError ? 409 : 400;
+    if (err instanceof AuthError) {
+      return NextResponse.json({ error: err.message, code: err.code }, { status: err.httpStatus });
+    }
+    const code = err instanceof DomainConflictError ? err.code : 'AUTHORIZE_ERROR';
+    const status =
+      code === 'CROSS_ACCOUNT_STRATEGY_FORBIDDEN'
+        ? 403
+        : err instanceof DomainConflictError
+          ? 409
+          : 400;
     return NextResponse.json(
       {
         error: err instanceof Error ? err.message : 'Authorization error',
-        code: err instanceof DomainConflictError ? err.code : 'AUTHORIZE_ERROR',
+        code,
       },
       { status },
     );

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { DomainConflictError } from '../../../src/domain/coordinator.js';
+import { AuthError, requireRequestAuthenticatedActor } from '../../../src/runtime/auth.js';
 import { getVidaTradeRuntime } from '../../../src/runtime/trade-service.js';
 
 export const dynamic = 'force-dynamic';
@@ -7,7 +8,7 @@ export const dynamic = 'force-dynamic';
 export async function POST(req: NextRequest) {
   try {
     const body = (await req.json()) as {
-      userAddress: string;
+      userAddress?: string;
       spotUsdcAtomic: string;
       perpCollateralFakeUsdcAtomic?: string;
       slippageBps: string;
@@ -16,13 +17,14 @@ export async function POST(req: NextRequest) {
       userPaused?: boolean;
     };
 
-    if (!body.userAddress || !body.spotUsdcAtomic) {
+    if (!body.spotUsdcAtomic) {
       return NextResponse.json({ error: 'Missing required preview parameters' }, { status: 400 });
     }
 
     const runtime = getVidaTradeRuntime();
+    const actorAddress = requireRequestAuthenticatedActor(req, runtime.store, body.userAddress);
     const preview = await runtime.previewStrategyPlan({
-      userAddress: body.userAddress,
+      userAddress: actorAddress,
       spotUsdcAtomic: BigInt(body.spotUsdcAtomic),
       perpCollateralFakeUsdcAtomic: BigInt(body.perpCollateralFakeUsdcAtomic ?? '0'),
       slippageBps: BigInt(body.slippageBps ?? '100'),
@@ -33,6 +35,9 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json(preview);
   } catch (err) {
+    if (err instanceof AuthError) {
+      return NextResponse.json({ error: err.message, code: err.code }, { status: err.httpStatus });
+    }
     const status = err instanceof DomainConflictError ? 409 : 422;
     return NextResponse.json(
       {

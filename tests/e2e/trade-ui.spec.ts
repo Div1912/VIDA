@@ -56,7 +56,7 @@ async function installInstrumentedEd25519Wallet(page: Page) {
       address: pubBase58,
       publicKey: rawPub,
       chains: ['solana:localnet', 'solana:devnet'],
-      features: ['solana:signTransaction'],
+      features: ['solana:signTransaction', 'solana:signMessage'],
     };
 
     const wallet = {
@@ -73,6 +73,19 @@ async function installInstrumentedEd25519Wallet(page: Page) {
         'standard:disconnect': {
           version: '1.0.0',
           disconnect: async () => {},
+        },
+        'solana:signMessage': {
+          version: '1.0.0',
+          signMessage: async (...inputs: Array<{ message: Uint8Array }>) => {
+            const results = [];
+            for (const inp of inputs) {
+              const sig = new Uint8Array(
+                await window.crypto.subtle.sign('Ed25519', kp.privateKey, new Uint8Array(inp.message)),
+              );
+              results.push({ signedMessage: inp.message, signature: sig });
+            }
+            return results;
+          },
         },
         'solana:signTransaction': {
           version: '1.0.0',
@@ -121,9 +134,10 @@ async function installInstrumentedEd25519Wallet(page: Page) {
   });
 }
 
-test('E2E — Complete Trade lifecycle, blocked/abstain states, wallet rejection + reload recovery, 150-slot withdrawal & mobile responsive check', async ({
+test('E2E — Auth challenge, preview allocation, collateral 15!=30, partial/full close & withdraw, rejection recovery, desktop+mobile check', async ({
   page,
 }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
   await installInstrumentedEd25519Wallet(page);
   await page.goto('/');
 
@@ -131,9 +145,10 @@ test('E2E — Complete Trade lifecycle, blocked/abstain states, wallet rejection
   await expect(page.getByTestId('environment-banner')).toContainText('LOCAL TEST ENVIRONMENT');
   await expect(page.getByTestId('environment-banner')).toContainText('DEPLOYED P0/P2: BLOCKED');
 
-  // 1. Connect genuine WebCrypto Wallet Standard provider & fund via local test faucet
+  // 1. Connect genuine WebCrypto Wallet Standard provider, verify wallet-signed session auth & fund via faucet
   await page.getByTestId('connect-wallet-VIDA Ed25519 Test Wallet').click();
   await expect(page.getByTestId('connected-wallet-badge')).toBeVisible();
+  await expect(page.getByTestId('auth-session-badge')).toContainText('AUTH VERIFIED');
   await page.getByTestId('btn-local-faucet').click();
   await expect(page.getByTestId('info-banner')).toContainText('Seeded local test balances');
   await expect(page.getByTestId('bal-jup-usdc')).toContainText('25.00');
@@ -166,6 +181,7 @@ test('E2E — Complete Trade lifecycle, blocked/abstain states, wallet rejection
   await page.getByTestId('input-scenario-funding').fill('15');
   await page.getByTestId('btn-fetch-preview').click();
   await expect(page.getByTestId('preview-decision-badge')).toContainText('ALLOW');
+  await expect(page.getByTestId('preview-capital-allocation')).toBeVisible();
   await page.getByTestId('btn-authorize-entry').click();
 
   // Deposit collateral + buy spot SOL
@@ -180,22 +196,30 @@ test('E2E — Complete Trade lifecycle, blocked/abstain states, wallet rejection
   });
   await page.getByTestId('btn-sign-perp-entry').click();
   await expect(page.getByTestId('error-banner')).toContainText('Wallet signature rejected on perp');
-  await expect(page.getByTestId('entry-op-label')).toContainText('OUTCOME_UNKNOWN_RECONCILING');
-  await expect(page.getByTestId('partial-recovery-box')).toBeVisible();
+  await expect(page.getByTestId('entry-op-label')).toContainText('FAILED');
+  await expect(page.getByTestId('partial-recovery-box')).toContainText('PARTIAL_EXECUTION');
 
   // Reload browser & reconnect wallet to prove SQLite state survival & recovery from Activity tab
   await page.reload();
   await page.getByTestId('connect-wallet-VIDA Ed25519 Test Wallet').click();
+  await expect(page.getByTestId('auth-session-badge')).toContainText('AUTH VERIFIED');
   await page.getByTestId('nav-activity').click();
-  await expect(page.getByTestId('op-row-op_1')).toContainText('OUTCOME_UNKNOWN_RECONCILING');
+  await expect(page.getByTestId('op-row-op_1')).toContainText('PARTIAL_EXECUTION');
   await page.getByTestId('btn-activity-recover-op_1').click();
   await expect(page.getByTestId('info-banner')).toContainText('RECOVERY_SPOT confirmed');
   await expect(page.getByTestId('op-row-op_1')).toContainText('FAILED');
 
-  // 4. Happy-path full entry -> position -> ReduceOnly close -> cooldown check -> complete collateral withdrawal
+  // Withdraw 10 fakeUsdc left from aborted recovery so Strategy 2 enters cleanly with zero active conflict
+  await page.getByTestId('nav-withdraw').click();
+  await page.getByTestId('btn-time-travel').click();
+  await page.getByTestId('btn-authorize-withdraw').click();
+  await page.getByTestId('btn-sign-withdraw').click();
+  await expect(page.getByTestId('withdrawal-stage-badge')).toContainText('PAID');
+
+  // 4. Happy-path 15 fakeUsdc deposit (confirm 15 != 30) -> position -> 50% partial close -> full close -> partial + full withdrawal
   await page.getByTestId('nav-markets').click();
-  await page.getByTestId('input-spot-usdc').fill('5.00');
-  await page.getByTestId('input-perp-deposit').fill('12.00');
+  await page.getByTestId('input-spot-usdc').fill('6.00');
+  await page.getByTestId('input-perp-deposit').fill('15.00');
   await page.getByTestId('input-scenario-funding').fill('15');
   await page.getByTestId('btn-fetch-preview').click();
   await expect(page.getByTestId('preview-decision-badge')).toContainText('ALLOW');
@@ -208,23 +232,35 @@ test('E2E — Complete Trade lifecycle, blocked/abstain states, wallet rejection
   await page.getByTestId('btn-sign-perp-entry').click();
   await expect(page.getByTestId('entry-op-label')).toContainText('SUCCEEDED');
 
-  // Reconciled position details
+  // Reconciled position details: contributed collateral MUST equal 15.00 (not 30.00!)
   await page.getByTestId('nav-position').click();
   await expect(page.getByTestId('strategy-lifecycle-badge')).toContainText('OPEN');
+  await expect(page.getByTestId('pos-contributed-collateral')).toContainText('15.00');
   await expect(page.getByTestId('pos-funding-incomplete')).toContainText('INCOMPLETE (LOCAL FIXTURE)');
 
-  // Mobile responsive check while viewing position & close screens
-  await page.setViewportSize({ width: 390, height: 844 });
-  const hasHorizontalOverflow = await page.evaluate(
+  // Desktop 1440x900 zero overflow check + Mobile 390x844 responsive check
+  const desktopOverflow = await page.evaluate(
     () => document.documentElement.scrollWidth > window.innerWidth + 4,
   );
-  expect(hasHorizontalOverflow).toBe(false);
+  expect(desktopOverflow).toBe(false);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobileOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth + 4,
+  );
+  expect(mobileOverflow).toBe(false);
 
-  // Close & Complete Withdrawal
+  // Partial 50% Close -> strategy remains OPEN -> Full Close remaining 50% -> CLOSED
   await page.getByTestId('nav-withdraw').click();
+  await page.getByTestId('select-close-mode').selectOption('HALF');
   await page.getByTestId('btn-authorize-exit').click();
   await page.getByTestId('btn-sign-perp-exit').click();
-  await expect(page.getByTestId('info-banner')).toContainText('PERP confirmed');
+  await page.getByTestId('btn-sign-spot-exit').click();
+  await expect(page.getByTestId('nav-withdraw')).toBeVisible();
+
+  // Remaining 100% Close
+  await page.getByTestId('select-close-mode').selectOption('FULL');
+  await page.getByTestId('btn-authorize-exit').click();
+  await page.getByTestId('btn-sign-perp-exit').click();
   await page.getByTestId('btn-sign-spot-exit').click();
   await expect(page.getByTestId('withdrawal-stage-badge')).toContainText('WAITING_VENUE');
 
@@ -234,13 +270,22 @@ test('E2E — Complete Trade lifecycle, blocked/abstain states, wallet rejection
   await expect(page.getByTestId('error-banner')).toBeVisible();
   await expect(page.getByTestId('withdrawal-stage-badge')).toContainText('WAITING_VENUE');
 
-  // Advance Surfpool slots past 150 and complete owner payout
+  // Advance Surfpool slots past 150, do partial EXACT_NET (5.00) withdrawal -> WAITING_VENUE, then remaining ALL -> PAID
   await page.getByTestId('btn-time-travel').click();
   await expect(page.getByTestId('info-banner')).toContainText('Advanced local Surfpool slot');
+  await page.getByTestId('select-withdraw-mode').selectOption('EXACT_NET');
+  await page.getByTestId('input-partial-withdraw').fill('5.00');
+  await page.getByTestId('btn-authorize-withdraw').click();
+  await page.getByTestId('btn-sign-withdraw').click();
+  await expect(page.getByTestId('withdrawal-stage-badge')).toContainText('WAITING_VENUE');
+
+  await page.getByTestId('select-withdraw-mode').selectOption('ALL');
+  await page.getByTestId('btn-authorize-withdraw').click();
   await page.getByTestId('btn-sign-withdraw').click();
   await expect(page.getByTestId('withdrawal-stage-badge')).toContainText('PAID');
   await expect(page.getByTestId('settlement-receipt')).toContainText(
     'FINAL VERIFIED STRATEGY SETTLEMENT RECEIPT',
   );
+  await expect(page.getByTestId('settlement-receipt')).toContainText('15.000000 Phoenix fakeUsdc');
   await expect(page.getByTestId('settlement-receipt')).toContainText('INCOMPLETE_LOCAL_FIXTURE');
 });
