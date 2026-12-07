@@ -1,0 +1,268 @@
+import { createHash } from 'node:crypto';
+import type {
+  DecisionInput,
+  IntentSpec,
+  OperationRecord,
+  StrategyDecision,
+  WithdrawalRecord,
+} from './types.js';
+
+export class DomainConflictError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'DomainConflictError';
+  }
+}
+
+export function hashDecisionInput(input: DecisionInput): string {
+  const canonical = JSON.stringify({
+    accountId: input.accountId,
+    accountRevision: input.accountRevision,
+    productMode: input.productMode,
+    controlMode: input.controlMode,
+    dataFreshness: input.dataFreshness,
+    authorityState: input.authorityState,
+    automationState: input.automationState,
+    policyVersion: input.policy.policyVersion,
+    requestedNotionalQuoteAtomic: input.requestedNotionalQuoteAtomic.toString(),
+    availableFreeQuoteAtomic: input.availableFreeQuoteAtomic.toString(),
+    expectedFundingBps: input.expectedFundingBps.toString(),
+    requestedSlippageBps: input.requestedSlippageBps.toString(),
+    userInstructionText: input.userInstructionText,
+    userPaused: input.userPaused,
+  });
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+/**
+ * Deterministic policy and constraint gate.
+ * Returns ALLOW only when freshness, authority, user constraints, and policy limits pass.
+ */
+export function evaluateStrategyDecision(input: DecisionInput): StrategyDecision {
+  const reasons: string[] = [];
+  let status: StrategyDecision['status'] = 'ALLOW';
+
+  if (input.userPaused || input.automationState !== 'ENABLED') {
+    status = 'BLOCKED';
+    reasons.push('AUTOMATION_OR_USER_PAUSED');
+  }
+  if (input.controlMode === 'SUGGEST') {
+    status = 'BLOCKED';
+    reasons.push('SUGGEST_MODE_CANNOT_EXECUTE');
+  }
+  if (input.authorityState !== 'VALID') {
+    status = 'BLOCKED';
+    reasons.push(`AUTHORITY_${input.authorityState}`);
+  }
+  if (input.policy.requireCurrentData && input.dataFreshness !== 'CURRENT') {
+    status = 'BLOCKED';
+    reasons.push(`DATA_${input.dataFreshness}`);
+  }
+  if (
+    input.nowMs !== undefined &&
+    input.quoteExpiresAtMs !== undefined &&
+    input.nowMs >= input.quoteExpiresAtMs
+  ) {
+    status = 'BLOCKED';
+    reasons.push('QUOTE_EXPIRED');
+  }
+  if (input.requestedNotionalQuoteAtomic <= 0n) {
+    status = 'BLOCKED';
+    reasons.push('INVALID_NOTIONAL');
+  }
+  if (input.requestedNotionalQuoteAtomic > input.policy.maxNotionalQuoteAtomic) {
+    status = 'BLOCKED';
+    reasons.push('EXCEEDS_POLICY_MAX_NOTIONAL');
+  }
+  if (input.requestedNotionalQuoteAtomic > input.availableFreeQuoteAtomic) {
+    status = 'BLOCKED';
+    reasons.push('INSUFFICIENT_FREE_CAPITAL');
+  }
+  if (input.requestedSlippageBps > input.policy.maxSlippageBps) {
+    status = 'BLOCKED';
+    reasons.push('EXCEEDS_MAX_SLIPPAGE');
+  }
+
+  // Abstain when economically below threshold (and not already hard-blocked)
+  if (
+    status === 'ALLOW' &&
+    input.expectedFundingBps < input.policy.minExpectedFundingBps
+  ) {
+    status = 'ABSTAIN';
+    reasons.push('FUNDING_BELOW_MIN_THRESHOLD');
+  }
+
+  return {
+    status,
+    reasonCodes: reasons,
+    inputConstraintHash: hashDecisionInput(input),
+    accountRevision: input.accountRevision,
+    policyVersion: input.policy.policyVersion,
+  };
+}
+
+/**
+ * Coordinator enforcing idempotency, reservations, and fail-closed authorization.
+ */
+export class OperationCoordinator {
+  private readonly operationsById = new Map<string, OperationRecord>();
+  private readonly idempotencyIndex = new Map<string, string>();
+  private readonly reservedByAccount = new Map<string, bigint>();
+  private readonly withdrawalsById = new Map<string, WithdrawalRecord>();
+  private seq = 0;
+
+  getReservedQuote(accountId: string): bigint {
+    return this.reservedByAccount.get(accountId) ?? 0n;
+  }
+
+  authorizeAndCreateOperation(
+    decision: StrategyDecision,
+    intent: IntentSpec,
+  ): OperationRecord {
+    if (decision.status !== 'ALLOW') {
+      throw new DomainConflictError(
+        `DECISION_${decision.status}`,
+        `Cannot authorize operation when decision status is ${decision.status}`,
+      );
+    }
+
+    const idemKey = `${intent.ownerId}:${intent.accountId}:${intent.operationType}:${intent.clientKey}`;
+    const existingId = this.idempotencyIndex.get(idemKey);
+    if (existingId) {
+      const existing = this.operationsById.get(existingId)!;
+      if (existing.canonicalPayloadHash !== intent.canonicalPayloadHash) {
+        throw new DomainConflictError(
+          'IDEMPOTENCY_PAYLOAD_MISMATCH',
+          'Same idempotency key used with different payload',
+        );
+      }
+      return existing;
+    }
+
+    this.seq += 1;
+    const operationId = `op_${this.seq}`;
+    const op: OperationRecord = {
+      operationId,
+      idempotencyKey: idemKey,
+      ownerId: intent.ownerId,
+      accountId: intent.accountId,
+      operationType: intent.operationType,
+      canonicalPayloadHash: intent.canonicalPayloadHash,
+      decisionHash: decision.inputConstraintHash,
+      accountRevision: decision.accountRevision,
+      policyVersion: decision.policyVersion,
+      reservedQuoteAtomic: intent.reservedQuoteAtomic,
+      lifecycle: 'READY',
+      txLifecycle: 'NOT_SUBMITTED',
+      spotOrderLifecycle: 'NOT_SUBMITTED',
+      perpOrderLifecycle: 'NOT_SUBMITTED',
+    };
+
+    this.operationsById.set(operationId, op);
+    this.idempotencyIndex.set(idemKey, operationId);
+    this.reservedByAccount.set(
+      intent.accountId,
+      this.getReservedQuote(intent.accountId) + intent.reservedQuoteAtomic,
+    );
+    return op;
+  }
+
+  /**
+   * Mark an operation UNKNOWN on timeout/transport ambiguity.
+   * Reservation remains held; blind replay as a new operation is blocked.
+   */
+  markOutcomeUnknown(operationId: string, errorCode: string): OperationRecord {
+    const op = this.operationsById.get(operationId);
+    if (!op) throw new Error(`Unknown operation ${operationId}`);
+    op.lifecycle = 'RECONCILING';
+    op.txLifecycle = 'UNKNOWN';
+    op.lastErrorCode = errorCode;
+    return op;
+  }
+
+  /**
+   * Reconcile a confirmed or failed operation and release its reservation once terminal.
+   */
+  reconcileTerminal(
+    operationId: string,
+    outcome: 'SUCCEEDED' | 'FAILED' | 'CANCELED',
+    txLifecycle: OperationRecord['txLifecycle'],
+  ): OperationRecord {
+    const op = this.operationsById.get(operationId);
+    if (!op) throw new Error(`Unknown operation ${operationId}`);
+    if (op.lifecycle === 'SUCCEEDED' || op.lifecycle === 'FAILED' || op.lifecycle === 'CANCELED') {
+      return op;
+    }
+    op.lifecycle = outcome;
+    op.txLifecycle = txLifecycle;
+    const currentReserved = this.getReservedQuote(op.accountId);
+    const nextReserved =
+      currentReserved > op.reservedQuoteAtomic
+        ? currentReserved - op.reservedQuoteAtomic
+        : 0n;
+    this.reservedByAccount.set(op.accountId, nextReserved);
+    return op;
+  }
+
+  requestWithdrawal(params: {
+    withdrawalId: string;
+    operationId: string;
+    accountId: string;
+    destination: string;
+    mode: 'EXACT_NET' | 'ALL';
+    requestedQuoteAtomic: bigint;
+    availableFreeQuoteAtomic: bigint;
+  }): WithdrawalRecord {
+    if (params.requestedQuoteAtomic > params.availableFreeQuoteAtomic) {
+      const blocked: WithdrawalRecord = {
+        withdrawalId: params.withdrawalId,
+        operationId: params.operationId,
+        accountId: params.accountId,
+        destination: params.destination,
+        mode: params.mode,
+        requestedQuoteAtomic: params.requestedQuoteAtomic,
+        deliveredQuoteAtomic: 0n,
+        stage: 'BLOCKED',
+        blockedReason: 'INSUFFICIENT_UNRESERVED_CAPITAL',
+      };
+      this.withdrawalsById.set(params.withdrawalId, blocked);
+      return blocked;
+    }
+
+    const record: WithdrawalRecord = {
+      withdrawalId: params.withdrawalId,
+      operationId: params.operationId,
+      accountId: params.accountId,
+      destination: params.destination,
+      mode: params.mode,
+      requestedQuoteAtomic: params.requestedQuoteAtomic,
+      deliveredQuoteAtomic: 0n,
+      stage: 'RESERVED',
+    };
+    this.withdrawalsById.set(params.withdrawalId, record);
+    return record;
+  }
+
+  advanceWithdrawal(
+    withdrawalId: string,
+    stage: WithdrawalRecord['stage'],
+    update?: { deliveredQuoteAtomic?: bigint; payoutTxSignature?: string; blockedReason?: string },
+  ): WithdrawalRecord {
+    const w = this.withdrawalsById.get(withdrawalId);
+    if (!w) throw new Error(`Unknown withdrawal ${withdrawalId}`);
+    w.stage = stage;
+    if (update?.deliveredQuoteAtomic !== undefined) {
+      w.deliveredQuoteAtomic = update.deliveredQuoteAtomic;
+    }
+    if (update?.payoutTxSignature !== undefined) {
+      w.payoutTxSignature = update.payoutTxSignature;
+    }
+    if (update?.blockedReason !== undefined) {
+      w.blockedReason = update.blockedReason;
+    }
+    return w;
+  }
+}

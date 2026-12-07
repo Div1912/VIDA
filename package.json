@@ -1,0 +1,20 @@
+{
+  "name": "vida",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "p0:verify": "tsx scripts/p0-verify.ts"
+  },
+  "dependencies": {
+    "@ellipsis-labs/rise": "0.13.0",
+    "@solana/kit": "8.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

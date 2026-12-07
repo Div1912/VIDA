@@ -43,18 +43,18 @@ These levels are evidence labels, not an automatic ladder to production permissi
 
 | Field | Current value |
 | --- | --- |
-| Work environment / OS | Not inspected |
-| Antigravity surface and version | Not inspected |
-| Node / package manager / runtime | Not selected |
-| Frontend and API framework | Not selected |
-| Solana client and wallet integration | Not selected |
-| Jupiter API schema/version | To verify against supported route |
-| Phoenix SDK exact version and program identity | To verify |
-| Rust / program framework / test runtime | To verify if required by capability |
+| Work environment / OS | Windows (WSL2 Ubuntu available; no Rust/Solana/Anchor installed) |
+| Antigravity surface and version | Antigravity IDE |
+| Node / package manager / runtime | Node `v24.15.0`, npm `11.12.1` (`package-lock.json`) |
+| Frontend and API framework | Not selected (deferred until route blockers resolved) |
+| Solana client and wallet integration | `@solana/kit` `8.6.0` (lockfile), `@solana/sysvars` `8.6.0` (devnet RPC + finalized CLI test-keypair SOL transfer verified; browser wallet C09 not built) |
+| Jupiter API schema/version | Swap V2 `https://api.jup.ag/swap/v2/order` & `/build` (verified mainnet HTTP 200; no devnet spot qualification) |
+| Phoenix SDK exact version and program identity | `@ellipsis-labs/rise` `0.13.0` (lockfile, dedupes `@solana/kit@8.6.0`, MIT, `engines.bun: >=1.4.4`, imports/derives PDAs in Node `v24.15.0`; Legacy `@ellipsis-labs/phoenix-sdk` excluded). Localnet fixture program IDs: `phoenixEternal` `EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih`, `ember` `EMBERpYNE6ehWmXymZZS2skiFmCa9V5dp14e1iduM5qy` |
+| Rust / program framework / test runtime | Not installed (WSL2 Ubuntu path available for P4) |
 | Hyperliquid SDK/API and account modes | P6 qualification; do not preinstall |
 | Dependency override and rationale | None |
-| Lockfile owner | Implementation owner, not yet assigned |
-| Validation evidence | None |
+| Lockfile owner | Implementation owner |
+| Validation evidence | `npm run typecheck` + `npm test` (11/11 P1 deterministic tests); `p0-devnet-transport.ts` finalized devnet transfer `5LvaYy...WiHe9S`; `p0-phoenix-artifact-probe.ts` dumped mainnet `.so`s (devnet null); `rise-public` LiteSVM blocked on `litesvm-win32-x64-msvc` (2026-12-07) |
 
 For each selected dependency record: official publisher/source, exact version or immutable revision, exports actually used, peers, supported runtime, license, reproducible install command, proof command and evidence ID. Verify wallet signing and serialization after any relevant change. Check the dependency graph for incompatible duplicate client versions; an override is not proof of compatibility.
 
