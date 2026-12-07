@@ -21,6 +21,7 @@ export type ReplayEvent =
     }
   | {
       readonly eventId: string;
+      readonly scope?: string;
       readonly kind: 'SPOT_FILL';
       readonly fillId: string;
       readonly side: 'BUY' | 'SELL';
@@ -32,6 +33,7 @@ export type ReplayEvent =
     }
   | {
       readonly eventId: string;
+      readonly scope?: string;
       readonly kind: 'PERP_FILL';
       readonly fillId: string;
       readonly side: 'BUY' | 'SELL';
@@ -42,6 +44,7 @@ export type ReplayEvent =
     }
   | {
       readonly eventId: string;
+      readonly scope?: string;
       readonly kind: 'FUNDING_SETTLEMENT';
       readonly settlementId: string;
       /** Positive when received, negative when paid. */
@@ -100,6 +103,7 @@ export function runDeterministicReplay(
   initialMarkPerpDen = 1n,
 ): ReplaySummary {
   const seenEventIds = new Set<string>();
+  const seenEconomicKeys = new Set<string>();
   let deduplicatedEventCount = 0;
 
   let freeQuoteAtomic = 0n;
@@ -128,7 +132,21 @@ export function runDeterministicReplay(
       deduplicatedEventCount += 1;
       continue;
     }
+    const economicKey =
+      ev.kind === 'SPOT_FILL'
+        ? `${ev.scope ?? 'default'}:spot_fill:${ev.fillId}`
+        : ev.kind === 'PERP_FILL'
+          ? `${ev.scope ?? 'default'}:perp_fill:${ev.fillId}`
+          : ev.kind === 'FUNDING_SETTLEMENT'
+            ? `${ev.scope ?? 'default'}:funding:${ev.settlementId}`
+            : null;
+    if (economicKey && seenEconomicKeys.has(economicKey)) {
+      seenEventIds.add(ev.eventId);
+      deduplicatedEventCount += 1;
+      continue;
+    }
     seenEventIds.add(ev.eventId);
+    if (economicKey) seenEconomicKeys.add(economicKey);
 
     switch (ev.kind) {
       case 'DEPOSIT': {

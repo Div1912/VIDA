@@ -23,6 +23,7 @@ export function hashDecisionInput(input: DecisionInput): string {
     accountRevision: input.accountRevision,
     productMode: input.productMode,
     controlMode: input.controlMode,
+    operationType: input.operationType ?? 'ENTER_PAIR',
     dataFreshness: input.dataFreshness,
     authorityState: input.authorityState,
     automationState: input.automationState,
@@ -39,15 +40,23 @@ export function hashDecisionInput(input: DecisionInput): string {
 
 /**
  * Deterministic policy and constraint gate.
- * Returns ALLOW only when freshness, authority, user constraints, and policy limits pass.
+ * Operation-specific rules separate entry profitability/automation checks from
+ * owner-authorized exits, risk reduction, and withdrawals.
  */
 export function evaluateStrategyDecision(input: DecisionInput): StrategyDecision {
+  const opType = input.operationType ?? 'ENTER_PAIR';
   const reasons: string[] = [];
   let status: StrategyDecision['status'] = 'ALLOW';
 
-  if (input.userPaused || input.automationState !== 'ENABLED') {
+  if (input.userPaused) {
     status = 'BLOCKED';
     reasons.push('AUTOMATION_OR_USER_PAUSED');
+  }
+  if (opType === 'ENTER_PAIR' && input.automationState !== 'ENABLED') {
+    status = 'BLOCKED';
+    if (!reasons.includes('AUTOMATION_OR_USER_PAUSED')) {
+      reasons.push('AUTOMATION_OR_USER_PAUSED');
+    }
   }
   if (input.controlMode === 'SUGGEST') {
     status = 'BLOCKED';
@@ -73,21 +82,22 @@ export function evaluateStrategyDecision(input: DecisionInput): StrategyDecision
     status = 'BLOCKED';
     reasons.push('INVALID_NOTIONAL');
   }
-  if (input.requestedNotionalQuoteAtomic > input.policy.maxNotionalQuoteAtomic) {
+  if (opType === 'ENTER_PAIR' && input.requestedNotionalQuoteAtomic > input.policy.maxNotionalQuoteAtomic) {
     status = 'BLOCKED';
     reasons.push('EXCEEDS_POLICY_MAX_NOTIONAL');
   }
-  if (input.requestedNotionalQuoteAtomic > input.availableFreeQuoteAtomic) {
+  if (opType !== 'EXIT_PAIR' && input.requestedNotionalQuoteAtomic > input.availableFreeQuoteAtomic) {
     status = 'BLOCKED';
     reasons.push('INSUFFICIENT_FREE_CAPITAL');
   }
-  if (input.requestedSlippageBps > input.policy.maxSlippageBps) {
+  if (opType !== 'WITHDRAW' && input.requestedSlippageBps > input.policy.maxSlippageBps) {
     status = 'BLOCKED';
     reasons.push('EXCEEDS_MAX_SLIPPAGE');
   }
 
-  // Abstain when economically below threshold (and not already hard-blocked)
+  // Entry profitability threshold applies only to opening new paired exposure
   if (
+    opType === 'ENTER_PAIR' &&
     status === 'ALLOW' &&
     input.expectedFundingBps < input.policy.minExpectedFundingBps
   ) {
@@ -105,7 +115,7 @@ export function evaluateStrategyDecision(input: DecisionInput): StrategyDecision
 }
 
 /**
- * Coordinator enforcing idempotency, reservations, and fail-closed authorization.
+ * Coordinator enforcing idempotency, aggregate reservations, and fail-closed authorization.
  */
 export class OperationCoordinator {
   private readonly operationsById = new Map<string, OperationRecord>();
@@ -116,6 +126,15 @@ export class OperationCoordinator {
 
   getReservedQuote(accountId: string): bigint {
     return this.reservedByAccount.get(accountId) ?? 0n;
+  }
+
+  hasUnresolvedUnknownExposure(accountId: string): boolean {
+    for (const op of this.operationsById.values()) {
+      if (op.accountId === accountId && op.txLifecycle === 'UNKNOWN') {
+        return true;
+      }
+    }
+    return false;
   }
 
   authorizeAndCreateOperation(
@@ -142,6 +161,24 @@ export class OperationCoordinator {
       return existing;
     }
 
+    if (intent.operationType === 'ENTER_PAIR' && this.hasUnresolvedUnknownExposure(intent.accountId)) {
+      throw new DomainConflictError(
+        'UNRESOLVED_UNKNOWN_EXPOSURE',
+        'Cannot authorize new entry while an unresolved UNKNOWN operation exists on this account',
+      );
+    }
+
+    const currentReserved = this.getReservedQuote(intent.accountId);
+    if (intent.authoritativeAvailableQuoteAtomic !== undefined) {
+      const remainingFree = intent.authoritativeAvailableQuoteAtomic - currentReserved;
+      if (intent.reservedQuoteAtomic > remainingFree) {
+        throw new DomainConflictError(
+          'INSUFFICIENT_UNRESERVED_CAPITAL',
+          `Requested reservation ${intent.reservedQuoteAtomic.toString()} exceeds unreserved capital ${remainingFree.toString()}`,
+        );
+      }
+    }
+
     this.seq += 1;
     const operationId = `op_${this.seq}`;
     const op: OperationRecord = {
@@ -165,8 +202,21 @@ export class OperationCoordinator {
     this.idempotencyIndex.set(idemKey, operationId);
     this.reservedByAccount.set(
       intent.accountId,
-      this.getReservedQuote(intent.accountId) + intent.reservedQuoteAtomic,
+      currentReserved + intent.reservedQuoteAtomic,
     );
+    return op;
+  }
+
+  /**
+   * Record an actual signed transaction without claiming network submission.
+   */
+  markSigned(operationId: string, txSignature: string): OperationRecord {
+    const op = this.operationsById.get(operationId);
+    if (!op) throw new Error(`Unknown operation ${operationId}`);
+    if (!txSignature) {
+      throw new DomainConflictError('EMPTY_SIGNATURE', 'Signature is required');
+    }
+    op.txSignature = txSignature;
     return op;
   }
 
@@ -185,17 +235,34 @@ export class OperationCoordinator {
 
   /**
    * Reconcile a confirmed or failed operation and release its reservation once terminal.
+   * Refuses SUCCEEDED without confirmed/finalized transport evidence.
    */
   reconcileTerminal(
     operationId: string,
     outcome: 'SUCCEEDED' | 'FAILED' | 'CANCELED',
     txLifecycle: OperationRecord['txLifecycle'],
+    evidence?: { txSignature?: string },
   ): OperationRecord {
     const op = this.operationsById.get(operationId);
     if (!op) throw new Error(`Unknown operation ${operationId}`);
     if (op.lifecycle === 'SUCCEEDED' || op.lifecycle === 'FAILED' || op.lifecycle === 'CANCELED') {
       return op;
     }
+
+    if (outcome === 'SUCCEEDED') {
+      const hasConfirm = txLifecycle === 'CONFIRMED' || txLifecycle === 'FINALIZED';
+      const sig = evidence?.txSignature ?? op.txSignature;
+      if (!hasConfirm || (evidence !== undefined && !sig)) {
+        throw new DomainConflictError(
+          'UNCONFIRMED_SUCCEEDED_REJECTED',
+          'Cannot mark operation SUCCEEDED without CONFIRMED/FINALIZED finality',
+        );
+      }
+      if (sig) {
+        op.txSignature = sig;
+      }
+    }
+
     op.lifecycle = outcome;
     op.txLifecycle = txLifecycle;
     const currentReserved = this.getReservedQuote(op.accountId);

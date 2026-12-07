@@ -104,6 +104,7 @@ export interface DecisionInput {
   readonly accountRevision: number;
   readonly productMode: ProductMode;
   readonly controlMode: ControlMode;
+  readonly operationType?: 'ENTER_PAIR' | 'EXIT_PAIR' | 'WITHDRAW';
   readonly dataFreshness: DataFreshness;
   readonly authorityState: AuthorityState;
   readonly automationState: AutomationState;
@@ -125,6 +126,7 @@ export interface IntentSpec {
   readonly operationType: 'ENTER_PAIR' | 'EXIT_PAIR' | 'WITHDRAW';
   readonly canonicalPayloadHash: string;
   readonly reservedQuoteAtomic: bigint;
+  readonly authoritativeAvailableQuoteAtomic?: bigint;
 }
 
 export interface OperationRecord {

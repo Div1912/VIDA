@@ -21,6 +21,8 @@ export type CapabilityStatus =
   | 'BLOCKED'
   | 'UNSUPPORTED';
 
+export type ExecutionContext = 'LIVE_OR_TESTNET' | 'ISOLATED_SIMULATION';
+
 export type RetryClassification =
   | 'NEVER'
   | 'RECONCILE_FIRST'
@@ -38,6 +40,12 @@ export type UiExecutionLabel =
   | 'SUCCEEDED'
   | 'FAILED'
   | 'CANCELED';
+
+export interface AuthoritativeAccountState {
+  readonly accountRevision: number;
+  readonly availableFreeQuoteAtomic: bigint;
+  readonly authorityState: DecisionInput['authorityState'];
+}
 
 export interface ServiceActionRequest {
   readonly clientKey: string;
@@ -60,10 +68,9 @@ export interface OperationProjection {
   readonly reasonCodes: readonly string[];
 }
 
-const EXECUTABLE_CAPABILITIES: ReadonlySet<CapabilityStatus> = new Set([
+const NON_SIMULATED_EXECUTABLE_CAPABILITIES: ReadonlySet<CapabilityStatus> = new Set([
   'EXECUTED_TEST',
   'EXECUTED_LIVE',
-  'SIMULATED',
 ]);
 
 export function projectUiLabel(op: OperationRecord): UiExecutionLabel {
@@ -80,6 +87,9 @@ export function projectUiLabel(op: OperationRecord): UiExecutionLabel {
   }
   if (op.txLifecycle === 'CONFIRMED' || op.txLifecycle === 'FINALIZED') {
     return 'CONFIRMED_RECONCILING';
+  }
+  if (op.txLifecycle === 'NOT_SUBMITTED' && op.txSignature) {
+    return 'SIGNED_NOT_SUBMITTED';
   }
   if (op.lifecycle === 'READY') {
     return 'AWAITING_SIGNATURE';
@@ -105,19 +115,71 @@ export function projectWithdrawalStatus(w: WithdrawalRecord): {
 
 /**
  * Normal application entry point for planning/decision -> operation authorization.
- * Blocked/abstaining decisions or unproven capabilities cannot authorize execution.
+ * Blocked/abstaining decisions, unproven capabilities, and non-isolated SIMULATED
+ * routes cannot authorize execution.
  */
 export class StrategyApplicationService {
-  constructor(private readonly coordinator = new OperationCoordinator()) {}
+  private readonly executionContext: ExecutionContext;
+  private readonly authoritativeAccounts = new Map<string, AuthoritativeAccountState>();
+
+  constructor(
+    private readonly coordinator = new OperationCoordinator(),
+    options?: { executionContext?: ExecutionContext },
+  ) {
+    this.executionContext = options?.executionContext ?? 'LIVE_OR_TESTNET';
+  }
+
+  /**
+   * Bind authoritative account state so caller-supplied balance/authority claims
+   * cannot override server-verified account facts.
+   */
+  setAuthoritativeAccountState(accountId: string, state: AuthoritativeAccountState): void {
+    this.authoritativeAccounts.set(accountId, state);
+  }
 
   getReservedQuote(accountId: string): bigint {
     return this.coordinator.getReservedQuote(accountId);
   }
 
   submitAction(req: ServiceActionRequest): OperationProjection {
-    const decision = evaluateStrategyDecision(req.decisionInput);
+    const authSnapshot = this.authoritativeAccounts.get(req.decisionInput.accountId);
+    const reserved = this.coordinator.getReservedQuote(req.decisionInput.accountId);
+    const baseFree =
+      authSnapshot?.availableFreeQuoteAtomic ?? req.decisionInput.availableFreeQuoteAtomic;
+    const unreservedFree = baseFree > reserved ? baseFree - reserved : 0n;
 
-    if (!EXECUTABLE_CAPABILITIES.has(req.routeCapabilityStatus)) {
+    const effectiveDecisionInput: DecisionInput = {
+      ...req.decisionInput,
+      operationType: req.operationType,
+      accountRevision: authSnapshot?.accountRevision ?? req.decisionInput.accountRevision,
+      authorityState: authSnapshot?.authorityState ?? req.decisionInput.authorityState,
+      availableFreeQuoteAtomic: unreservedFree,
+    };
+
+    const decision = evaluateStrategyDecision(effectiveDecisionInput);
+
+    const isCapabilityAllowed =
+      NON_SIMULATED_EXECUTABLE_CAPABILITIES.has(req.routeCapabilityStatus) ||
+      (this.executionContext === 'ISOLATED_SIMULATION' &&
+        req.routeCapabilityStatus === 'SIMULATED');
+
+    if (!isCapabilityAllowed) {
+      // If business decision already blocked/abstained (e.g. STALE or below funding threshold),
+      // preserve HTTP 200 with submitted:false when capability is merely SIMULATED; otherwise 422.
+      if (req.routeCapabilityStatus === 'SIMULATED' && decision.status !== 'ALLOW') {
+        return {
+          httpStatus: 200,
+          businessStatus: decision.status,
+          submitted: false,
+          uiLabel: decision.status === 'BLOCKED' ? 'BLOCKED' : 'ABSTAINED',
+          decision,
+          operation: null,
+          allowedNextActions: ['EDIT_CONSTRAINTS_OR_WAIT'],
+          retryClassification: 'NEW_APPROVAL',
+          reasonCodes: decision.reasonCodes,
+        };
+      }
+
       return {
         httpStatus: 422,
         businessStatus: 'CAPABILITY_UNPROVEN',
@@ -128,15 +190,15 @@ export class StrategyApplicationService {
         allowedNextActions: ['INSPECT_CAPABILITY_BLOCKER'],
         retryClassification: 'NEVER',
         reasonCodes: [
-          `CAPABILITY_${req.routeCapabilityStatus}`,
+          req.routeCapabilityStatus === 'SIMULATED'
+            ? 'CAPABILITY_SIMULATED_NOT_LIVE'
+            : `CAPABILITY_${req.routeCapabilityStatus}`,
           ...decision.reasonCodes,
         ],
       };
     }
 
     if (decision.status !== 'ALLOW') {
-      // Deliberately return HTTP 200 with submitted:false and blocked/abstained business status
-      // so UI must inspect businessStatus rather than assuming HTTP 200 means submitted.
       return {
         httpStatus: 200,
         businessStatus: decision.status,
@@ -154,10 +216,14 @@ export class StrategyApplicationService {
       const op = this.coordinator.authorizeAndCreateOperation(decision, {
         clientKey: req.clientKey,
         ownerId: req.ownerId,
-        accountId: req.decisionInput.accountId,
+        accountId: effectiveDecisionInput.accountId,
         operationType: req.operationType,
         canonicalPayloadHash: req.canonicalPayloadHash,
-        reservedQuoteAtomic: req.decisionInput.requestedNotionalQuoteAtomic,
+        reservedQuoteAtomic:
+          req.operationType === 'EXIT_PAIR'
+            ? 0n
+            : effectiveDecisionInput.requestedNotionalQuoteAtomic,
+        authoritativeAvailableQuoteAtomic: baseFree,
       });
 
       const uiLabel = projectUiLabel(op);
@@ -177,13 +243,20 @@ export class StrategyApplicationService {
         allowedNextActions: isUnknown
           ? ['RECONCILE_OPERATION']
           : op.lifecycle === 'READY'
-            ? ['REQUEST_WALLET_SIGNATURE', 'CANCEL_OPERATION']
+            ? uiLabel === 'SIGNED_NOT_SUBMITTED'
+              ? ['SUBMIT_SIGNED_TX', 'CANCEL_OPERATION']
+              : ['REQUEST_WALLET_SIGNATURE', 'CANCEL_OPERATION']
             : ['POLL_STATUS'],
         retryClassification: isUnknown ? 'RECONCILE_FIRST' : 'SAFE_SAME_IDENTITY',
         reasonCodes: [],
       };
     } catch (err) {
-      if (err instanceof DomainConflictError && err.code === 'IDEMPOTENCY_PAYLOAD_MISMATCH') {
+      if (
+        err instanceof DomainConflictError &&
+        (err.code === 'IDEMPOTENCY_PAYLOAD_MISMATCH' ||
+          err.code === 'UNRESOLVED_UNKNOWN_EXPOSURE' ||
+          err.code === 'INSUFFICIENT_UNRESERVED_CAPITAL')
+      ) {
         return {
           httpStatus: 409,
           businessStatus: decision.status,
@@ -191,13 +264,21 @@ export class StrategyApplicationService {
           uiLabel: 'BLOCKED',
           decision,
           operation: null,
-          allowedNextActions: ['USE_NEW_CLIENT_KEY'],
-          retryClassification: 'NEVER',
+          allowedNextActions:
+            err.code === 'UNRESOLVED_UNKNOWN_EXPOSURE'
+              ? ['RECONCILE_OPERATION']
+              : ['USE_NEW_CLIENT_KEY'],
+          retryClassification:
+            err.code === 'UNRESOLVED_UNKNOWN_EXPOSURE' ? 'RECONCILE_FIRST' : 'NEVER',
           reasonCodes: [err.code],
         };
       }
       throw err;
     }
+  }
+
+  markSigned(operationId: string, txSignature: string): OperationRecord {
+    return this.coordinator.markSigned(operationId, txSignature);
   }
 
   markOutcomeUnknown(operationId: string, errorCode: string): OperationRecord {
@@ -208,7 +289,8 @@ export class StrategyApplicationService {
     operationId: string,
     outcome: 'SUCCEEDED' | 'FAILED' | 'CANCELED',
     txLifecycle: OperationRecord['txLifecycle'],
+    evidence?: { txSignature?: string },
   ): OperationRecord {
-    return this.coordinator.reconcileTerminal(operationId, outcome, txLifecycle);
+    return this.coordinator.reconcileTerminal(operationId, outcome, txLifecycle, evidence);
   }
 }

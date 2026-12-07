@@ -94,6 +94,15 @@ export function transitionStrategyLifecycle(
         `Cannot mark strategy CLOSED with residual base exposure ${residual.toString()} without owner disposition`,
       );
     }
+    if (
+      (state.position.spotBaseAtomic !== 0n || state.position.signedPerpBaseAtomic !== 0n) &&
+      !state.position.ownerAcceptedResidualDisposition
+    ) {
+      throw new InvalidLifecycleTransitionError(
+        'LEGS_NOT_CLOSED',
+        'Cannot mark strategy CLOSED while spot or perp leg remains open without owner disposition',
+      );
+    }
   }
 
   return {
