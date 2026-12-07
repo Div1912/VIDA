@@ -81,14 +81,19 @@ test('P1.12 moving weighted-average entry attribution across partial fills at di
 test('P1.13 gapped/unavailable data and revoked/expired authority block execution', () => {
   const svc = new StrategyApplicationService();
   svc.setAuthoritativeAccountState('acct_gate_1', {
+    ownerId: 'owner_1',
     accountRevision: 5,
     availableFreeQuoteAtomic: 250_000_000n,
     authorityState: 'VALID',
+    policy: POLICY,
+    environment: 'DEVNET_TEST',
   });
+  svc.setTrustedRouteCapability('route_gate', 'EXECUTED_TEST');
   for (const freshness of ['STALE', 'GAPPED', 'UNAVAILABLE'] as const) {
     const res = svc.submitAction({
       clientKey: `ck_${freshness}`,
       ownerId: 'owner_1',
+      routeId: 'route_gate',
       canonicalPayloadHash: `h_${freshness}`,
       operationType: 'ENTER_PAIR',
       routeCapabilityStatus: 'EXECUTED_TEST',

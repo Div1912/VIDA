@@ -12,10 +12,14 @@ import {
   buildDepositIxsResolved,
   buildMarketOrderPacketFromMarketParams,
   buildPlaceMarketOrderIxResolved,
+  buildRegisterTraderIxResolved,
   buildWithdrawIxsResolved,
+  decodeOrderbook,
   decodeTrader,
+  deriveTraderAddresses,
   OrderFlags,
   Side,
+  ticksToUsdWithMarketParams,
   type ActiveTraderBufferAddressArray,
   type Authority,
   type EmberStateAddress,
@@ -34,6 +38,10 @@ import {
   type WithdrawQueueAddress,
 } from '@ellipsis-labs/rise';
 import { roundToLotIncrement } from '../domain/money.js';
+import {
+  prepareUnsignedTransaction,
+  type PreparedUnsignedTransaction,
+} from './solana-tx-verify.js';
 import type {
   LocalSolanaTransport,
   SignedTransactionEnvelope,
@@ -80,6 +88,15 @@ const fixture = require('@ellipsis-labs/rise/test-fixtures/default-localnet.json
       dataBase64: string;
     }[];
   }[];
+  setupTransactions: {
+    name: string;
+    instructions: {
+      name: string;
+      programId: string;
+      accounts: { pubkey: string; isSigner: boolean; isWritable: boolean }[];
+      dataBase64: string;
+    }[];
+  }[];
 };
 
 export const PHOENIX_SOL_LOT_SIZE_ATOMS = 10_000_000n; // 0.01 SOL (baseLotDecimals=2)
@@ -93,6 +110,38 @@ function seedBytes(seed: string): Uint8Array {
   return new Uint8Array(
     createHash('sha256').update(`${fixture.keypairBaseSeed}-${seed}`).digest(),
   );
+}
+
+export interface PhoenixLiveMarketSnapshot {
+  readonly symbol: string;
+  readonly marketAddress: string;
+  readonly status: number;
+  readonly bestBidUsd: number | null;
+  readonly bestAskUsd: number | null;
+  readonly midUsd: number | null;
+  readonly bidDepthBaseLots: bigint;
+  readonly askDepthBaseLots: bigint;
+  readonly baseLotDecimals: number;
+  readonly lotSizeAtoms: bigint;
+  readonly defaultTakerFeeMicro: number;
+  readonly orderbookLastUpdateSlot: bigint;
+  readonly currentSlot: bigint;
+  readonly fundingStatus: 'UNAVAILABLE_LOCAL_FIXTURE';
+  readonly observedAtMs: number;
+}
+
+export interface UserPhoenixTraderInfo {
+  readonly authority: string;
+  readonly traderAccount: string;
+  readonly fakeUsdcAta: string;
+  readonly phoenixCollateralAta: string;
+  readonly isOnboarded: boolean;
+  readonly signedBaseLots: bigint;
+  readonly signedBaseAtoms: bigint;
+  readonly quoteLotCollateral: bigint;
+  readonly unresolvedOrderCount: number;
+  readonly flags: number;
+  readonly fakeUsdcWalletBalance: bigint;
 }
 
 export interface PhoenixPositionSnapshot {
@@ -411,5 +460,421 @@ export class PhoenixPerpLocalAdapter {
     }));
 
     return this.transport.sendAndConfirm(this.payer, signedIxs);
+  }
+
+  /**
+   * Read live Phoenix SOL-PERP orderbook and slot state from Surfpool.
+   * Never fabricates live funding rates when local fixture has no funding settlement stream.
+   */
+  async readLiveSolMarketSnapshot(): Promise<PhoenixLiveMarketSnapshot> {
+    const market = fixture.markets.find((m) => m.symbol === 'SOL')!;
+    const bytes = await this.transport.getAccountBytes(address(market.orderbook));
+    if (!bytes) {
+      throw new Error(`Phoenix SOL orderbook ${market.orderbook} not found on local RPC`);
+    }
+    const ob = decodeOrderbook(bytes);
+    const currentSlot = await this.transport.getProcessedSlot();
+    const mp = {
+      tickSize: Number(ob.header.tickSizeInQuoteLotsPerBaseLot),
+      baseLotsDecimals: ob.header.baseLotsDecimals,
+    };
+    const topBid = ob.bids[0];
+    const topAsk = ob.asks[0];
+    const bestBidUsd = topBid ? ticksToUsdWithMarketParams(topBid.orderId.priceInTicks, mp) : null;
+    const bestAskUsd = topAsk ? ticksToUsdWithMarketParams(topAsk.orderId.priceInTicks, mp) : null;
+    const midUsd =
+      bestBidUsd !== null && bestAskUsd !== null ? (bestBidUsd + bestAskUsd) / 2 : null;
+    const lotScale = 10n ** BigInt(9 - ob.header.baseLotsDecimals);
+
+    return {
+      symbol: ob.header.assetSymbol,
+      marketAddress: market.orderbook,
+      status: ob.header.marketStatus,
+      bestBidUsd,
+      bestAskUsd,
+      midUsd,
+      bidDepthBaseLots: ob.bids.reduce((acc, b) => acc + b.order.numBaseLotsRemaining, 0n),
+      askDepthBaseLots: ob.asks.reduce((acc, a) => acc + a.order.numBaseLotsRemaining, 0n),
+      baseLotDecimals: ob.header.baseLotsDecimals,
+      lotSizeAtoms: lotScale,
+      defaultTakerFeeMicro: ob.header.defaultTakerFeeMicro,
+      orderbookLastUpdateSlot: ob.header.sequenceNumber.lastUpdateSlot,
+      currentSlot,
+      fundingStatus: 'UNAVAILABLE_LOCAL_FIXTURE',
+      observedAtMs: Date.now(),
+    };
+  }
+
+  /**
+   * Resolve Phoenix Trader PDA, ATAs, and live decoded on-chain state for ANY user wallet pubkey.
+   */
+  async resolveUserTraderInfo(userAddress: string): Promise<UserPhoenixTraderInfo> {
+    const owner = address(userAddress);
+    const derived = deriveTraderAddresses(
+      owner as Authority,
+      0,
+      0,
+      fixture.programs.phoenixEternal as PhoenixProgramAddress,
+    );
+    const traderAccount = await derived.traderAccount();
+    const fakeUsdcAta = await this.transport.findAssociatedTokenAddress(
+      owner,
+      address(PHOENIX_FAKE_USDC_MINT),
+    );
+    const phoenixCollateralAta = await this.transport.findAssociatedTokenAddress(
+      owner,
+      address(PHOENIX_CANONICAL_COLLATERAL_MINT),
+    );
+
+    const [traderBytes, fakeUsdcWalletBalance] = await Promise.all([
+      this.transport.getAccountBytes(traderAccount),
+      this.transport.getTokenBalance(owner, address(PHOENIX_FAKE_USDC_MINT)),
+    ]);
+
+    if (!traderBytes) {
+      return {
+        authority: userAddress,
+        traderAccount,
+        fakeUsdcAta,
+        phoenixCollateralAta,
+        isOnboarded: false,
+        signedBaseLots: 0n,
+        signedBaseAtoms: 0n,
+        quoteLotCollateral: 0n,
+        unresolvedOrderCount: 0,
+        flags: 0,
+        fakeUsdcWalletBalance,
+      };
+    }
+
+    const decoded = decodeTrader(traderBytes);
+    const market = fixture.markets.find((m) => m.symbol === 'SOL')!;
+    const solMarketIdx = BigInt(fixture.markets.findIndex((m) => m.symbol === 'SOL'));
+    const entry = decoded.positions.entries.find((e) => e.key === solMarketIdx);
+    const signedBaseLots = entry ? entry.value.baseLotPosition : 0n;
+    const lotScale = 10n ** BigInt(9 - market.baseLotDecimals);
+
+    return {
+      authority: userAddress,
+      traderAccount,
+      fakeUsdcAta,
+      phoenixCollateralAta,
+      isOnboarded: true,
+      signedBaseLots,
+      signedBaseAtoms: signedBaseLots * lotScale,
+      quoteLotCollateral: decoded.state.quoteLotCollateral,
+      unresolvedOrderCount: decoded.occupiedConditionalOrderIndices.length,
+      flags: decoded.state.flags,
+      fakeUsdcWalletBalance,
+    };
+  }
+
+  /**
+   * Local Phoenix venue onboarding for a separate user-controlled wallet.
+   * Fixture admin (`payer`) performs ONLY admin-gated registration & capability bits + optional local test faucet seeding.
+   * Fixture admin NEVER signs trades, swaps, deposits, or withdrawals for the user wallet.
+   */
+  async onboardUserWallet(params: {
+    userAddress: string;
+    fundMinSol?: boolean;
+    seedFakeUsdcAtomic?: bigint;
+    seedMainnetUsdcAtomic?: bigint;
+  }): Promise<{
+    traderAccount: string;
+    onboardTxSig?: string;
+    faucetSeeded: boolean;
+  }> {
+    await this.initLocalSigners();
+    const owner = address(params.userAddress);
+    const info = await this.resolveUserTraderInfo(params.userAddress);
+
+    if (params.fundMinSol) {
+      const currentSol = await this.transport.getSolBalance(owner);
+      if (currentSol < 1_000_000_000n) {
+        await this.transport.airdropLocal(owner, 2_000_000_000n);
+      }
+    }
+
+    let faucetSeeded = false;
+    if (params.seedFakeUsdcAtomic && params.seedFakeUsdcAtomic > 0n) {
+      await this.transport.rawRpcCall('surfnet_setTokenAccount', [
+        params.userAddress,
+        PHOENIX_FAKE_USDC_MINT,
+        { amount: Number(params.seedFakeUsdcAtomic), state: 'initialized' },
+      ]);
+      faucetSeeded = true;
+    }
+    if (params.seedMainnetUsdcAtomic && params.seedMainnetUsdcAtomic > 0n) {
+      await this.transport.rawRpcCall('surfnet_setTokenAccount', [
+        params.userAddress,
+        'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+        { amount: Number(params.seedMainnetUsdcAtomic), state: 'initialized' },
+      ]);
+      faucetSeeded = true;
+    }
+
+    if (info.isOnboarded) {
+      return { traderAccount: info.traderAccount, faucetSeeded };
+    }
+
+    const createAtaIdempotent = (mintAddr: string, ataAddr: string): Instruction => ({
+      programAddress: address('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL'),
+      accounts: [
+        { address: this.payer.address, role: AccountRole.WRITABLE_SIGNER, ...({ signer: this.payer } as Record<string, unknown>) },
+        { address: address(ataAddr), role: AccountRole.WRITABLE },
+        { address: owner, role: AccountRole.READONLY },
+        { address: address(mintAddr), role: AccountRole.READONLY },
+        { address: address('11111111111111111111111111111111'), role: AccountRole.READONLY },
+        { address: address('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'), role: AccountRole.READONLY },
+      ],
+      data: new Uint8Array([1]),
+    });
+
+    const regIx = buildRegisterTraderIxResolved({
+      exchange: {
+        phoenixProgramAddress: fixture.programs.phoenixEternal as PhoenixProgramAddress,
+        logAuthorityAddress: fixture.addresses.logAuthority as LogAuthorityAddress,
+        globalConfigurationAddress: fixture.addresses.globalConfig as GlobalConfigurationAddress,
+      },
+      trader: {
+        payer: this.payer.address as Authority,
+        authority: owner as Authority,
+        traderAccount: info.traderAccount as TraderAddress,
+      },
+      maxPositions: 32n,
+      traderPdaIndex: 0,
+      traderSubaccountIndex: 0,
+    });
+
+    const tplEn = fixture.setupTransactions
+      .find((t) => t.name === 'seedTaker0Collateral')
+      ?.instructions.find((i) => i.name === 'enableTaker0TraderCapabilities');
+    if (!tplEn) {
+      throw new Error('Missing enableTraderCapabilities template in Phoenix fixture');
+    }
+
+    const enIx: Instruction = {
+      programAddress: address(tplEn.programId),
+      accounts: tplEn.accounts.map((a, idx) =>
+        idx === 5
+          ? { address: address(info.traderAccount), role: AccountRole.WRITABLE }
+          : {
+              address: address(a.pubkey),
+              role: a.isSigner
+                ? AccountRole.READONLY_SIGNER
+                : a.isWritable
+                  ? AccountRole.WRITABLE
+                  : AccountRole.READONLY,
+              ...(a.isSigner ? { signer: this.payer } : {}),
+            },
+      ),
+      data: new Uint8Array(Buffer.from(tplEn.dataBase64, 'base64')),
+    };
+
+    const regSignedIx: Instruction = {
+      programAddress: regIx.programAddress as Address,
+      accounts: regIx.accounts.map((a) => ({
+        address: a.address as Address,
+        role: a.role,
+        ...(a.address === this.payer.address ? { signer: this.payer } : {}),
+      })),
+      data: regIx.data,
+    };
+
+    const tx = await this.transport.sendAndConfirm(this.payer, [
+      createAtaIdempotent(PHOENIX_FAKE_USDC_MINT, info.fakeUsdcAta),
+      createAtaIdempotent(PHOENIX_CANONICAL_COLLATERAL_MINT, info.phoenixCollateralAta),
+      regSignedIx,
+      enIx,
+    ]);
+
+    return {
+      traderAccount: info.traderAccount,
+      onboardTxSig: tx.signature,
+      faucetSeeded,
+    };
+  }
+
+  /**
+   * Prepare an UNSIGNED collateral deposit tx for the browser wallet (`feePayer` & `authority` = userAddress).
+   */
+  async prepareUnsignedDepositCollateral(params: {
+    userAddress: string;
+    amountAtoms: bigint;
+  }): Promise<PreparedUnsignedTransaction> {
+    const info = await this.resolveUserTraderInfo(params.userAddress);
+    if (!info.isOnboarded) {
+      throw new Error(`PHOENIX_TRADER_NOT_ONBOARDED: Onboard ${params.userAddress} on local Phoenix first`);
+    }
+    const built = buildDepositIxsResolved({
+      feePayer: params.userAddress as Authority,
+      exchange: {
+        phoenixProgramAddress: fixture.programs.phoenixEternal as PhoenixProgramAddress,
+        logAuthorityAddress: fixture.addresses.logAuthority as LogAuthorityAddress,
+        globalConfigurationAddress: fixture.addresses.globalConfig as GlobalConfigurationAddress,
+        canonicalMint: PHOENIX_CANONICAL_COLLATERAL_MINT as MintAddress,
+        usdcMint: PHOENIX_FAKE_USDC_MINT as MintAddress,
+        globalVault: fixture.addresses.globalVault as GlobalVaultAddress,
+        globalTraderIndex: fixture.addresses.globalTraderIndex as GlobalTraderIndexAddressArray,
+        activeTraderBuffer: fixture.addresses.activeTraderBuffer as ActiveTraderBufferAddressArray,
+        emberState: fixture.addresses.emberState as EmberStateAddress,
+        emberVault: fixture.addresses.emberVault as EmberVaultAddress,
+      },
+      trader: {
+        authority: params.userAddress as Authority,
+        traderAccount: info.traderAccount as TraderAddress,
+        usdcTokenAccount: info.fakeUsdcAta as TokenAccountAddress,
+        phoenixTokenAccount: info.phoenixCollateralAta as TokenAccountAddress,
+      },
+      amount: params.amountAtoms,
+    });
+
+    const instructions: Instruction[] = built.instructions.map((ix) => ({
+      programAddress: ix.programAddress as Address,
+      accounts: ix.accounts.map((a) => ({
+        address: a.address as Address,
+        role: a.role,
+      })),
+      data: ix.data,
+    }));
+
+    return prepareUnsignedTransaction({
+      transport: this.transport,
+      feePayer: params.userAddress,
+      instructions,
+    });
+  }
+
+  /**
+   * Prepare an UNSIGNED SOL-PERP market order for the browser wallet (`feePayer` & `authority` = userAddress).
+   * Server refreshes oracle/spline first; NO fixture key ever signs the user's order.
+   */
+  async prepareUnsignedSolMarketOrder(params: {
+    userAddress: string;
+    side: 'SHORT' | 'LONG';
+    baseUnits: string;
+    priceLimitUsd: string;
+    reduceOnly: boolean;
+  }): Promise<PreparedUnsignedTransaction> {
+    await this.refreshLocalOracleAndSpline();
+    const info = await this.resolveUserTraderInfo(params.userAddress);
+    if (!info.isOnboarded) {
+      throw new Error(`PHOENIX_TRADER_NOT_ONBOARDED: Onboard ${params.userAddress} on local Phoenix first`);
+    }
+
+    if (params.reduceOnly) {
+      if (info.signedBaseLots === 0n) {
+        throw new Error('REDUCE_ONLY_NO_POSITION: Cannot place reduceOnly exit when position is flat');
+      }
+      if (params.side === 'LONG' && info.signedBaseLots > 0n) {
+        throw new Error('REDUCE_ONLY_WRONG_SIDE: Cannot bid to reduce an already long position');
+      }
+      if (params.side === 'SHORT' && info.signedBaseLots < 0n) {
+        throw new Error('REDUCE_ONLY_WRONG_SIDE: Cannot ask to reduce an already short position');
+      }
+    }
+
+    const market = fixture.markets.find((m) => m.symbol === 'SOL')!;
+    const orderPacket = buildMarketOrderPacketFromMarketParams(
+      {
+        side: params.side === 'LONG' ? Side.Bid : Side.Ask,
+        priceLimitUsd: params.priceLimitUsd,
+        baseUnits: params.baseUnits,
+        minBaseUnitsToFill: params.baseUnits,
+        orderFlags: params.reduceOnly ? OrderFlags.ReduceOnly : OrderFlags.None,
+      },
+      {
+        tickSize: market.tickSizeInQuoteLotsPerBaseLot,
+        baseLotsDecimals: market.baseLotDecimals,
+      },
+    );
+
+    const ix = buildPlaceMarketOrderIxResolved({
+      exchange: {
+        phoenixProgramAddress: fixture.programs.phoenixEternal as PhoenixProgramAddress,
+        logAuthorityAddress: fixture.addresses.logAuthority as LogAuthorityAddress,
+        globalConfigurationAddress: fixture.addresses.globalConfig as GlobalConfigurationAddress,
+        perpAssetMap: fixture.addresses.perpAssetMap as PerpAssetMapAddress,
+        globalTraderIndex: fixture.addresses.globalTraderIndex as GlobalTraderIndexAddressArray,
+        activeTraderBuffer: fixture.addresses.activeTraderBuffer as ActiveTraderBufferAddressArray,
+      },
+      market: {
+        marketAddress: market.orderbook as MarketAddress,
+        splineCollection: market.spline as SplineCollectionAddress,
+      },
+      trader: {
+        authority: params.userAddress as Authority,
+        traderAccount: info.traderAccount as TraderAddress,
+      },
+      orderPacket,
+    });
+
+    const unsignedIx: Instruction = {
+      programAddress: ix.programAddress as Address,
+      accounts: ix.accounts.map((a) => ({
+        address: a.address as Address,
+        role: a.role,
+      })),
+      data: ix.data,
+    };
+
+    return prepareUnsignedTransaction({
+      transport: this.transport,
+      feePayer: params.userAddress,
+      instructions: [unsignedIx],
+    });
+  }
+
+  /**
+   * Prepare an UNSIGNED Phoenix collateral withdrawal tx for the browser wallet (`feePayer` & `authority` = userAddress).
+   */
+  async prepareUnsignedWithdrawCollateral(params: {
+    userAddress: string;
+    amountAtoms: bigint;
+  }): Promise<PreparedUnsignedTransaction> {
+    await this.refreshLocalOracleAndSpline();
+    const info = await this.resolveUserTraderInfo(params.userAddress);
+    if (!info.isOnboarded) {
+      throw new Error(`PHOENIX_TRADER_NOT_ONBOARDED: Onboard ${params.userAddress} on local Phoenix first`);
+    }
+    const built = buildWithdrawIxsResolved({
+      feePayer: params.userAddress as Authority,
+      exchange: {
+        phoenixProgramAddress: fixture.programs.phoenixEternal as PhoenixProgramAddress,
+        logAuthorityAddress: fixture.addresses.logAuthority as LogAuthorityAddress,
+        globalConfigurationAddress: fixture.addresses.globalConfig as GlobalConfigurationAddress,
+        canonicalMint: PHOENIX_CANONICAL_COLLATERAL_MINT as MintAddress,
+        usdcMint: PHOENIX_FAKE_USDC_MINT as MintAddress,
+        perpAssetMap: fixture.addresses.perpAssetMap as PerpAssetMapAddress,
+        globalVault: fixture.addresses.globalVault as GlobalVaultAddress,
+        withdrawQueue: fixture.addresses.withdrawQueue as WithdrawQueueAddress,
+        globalTraderIndex: fixture.addresses.globalTraderIndex as GlobalTraderIndexAddressArray,
+        activeTraderBuffer: fixture.addresses.activeTraderBuffer as ActiveTraderBufferAddressArray,
+        emberState: fixture.addresses.emberState as EmberStateAddress,
+        emberVault: fixture.addresses.emberVault as EmberVaultAddress,
+      },
+      trader: {
+        authority: params.userAddress as Authority,
+        traderAccount: info.traderAccount as TraderAddress,
+        usdcTokenAccount: info.fakeUsdcAta as TokenAccountAddress,
+        phoenixTokenAccount: info.phoenixCollateralAta as TokenAccountAddress,
+      },
+      amount: params.amountAtoms,
+    });
+
+    const instructions: Instruction[] = built.instructions.map((ix) => ({
+      programAddress: ix.programAddress as Address,
+      accounts: ix.accounts.map((a) => ({
+        address: a.address as Address,
+        role: a.role,
+      })),
+      data: ix.data,
+    }));
+
+    return prepareUnsignedTransaction({
+      transport: this.transport,
+      feePayer: params.userAddress,
+      instructions,
+    });
   }
 }

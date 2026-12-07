@@ -3,3 +3,8 @@ node_modules/
 .agents/
 .env
 .env.*
+.next/
+next-env.d.ts
+playwright-report/
+test-results/
+tsconfig.tsbuildinfo

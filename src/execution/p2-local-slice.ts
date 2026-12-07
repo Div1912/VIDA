@@ -155,6 +155,7 @@ export async function runP2LocalVerticalSlice(params?: {
     availableFreeQuoteAtomic: jupiterUsdcBefore,
     authorityState: 'VALID',
     policy: LOCAL_SLICE_POLICY,
+    environment: 'LOCAL_SURFPOOL',
   });
   service.setTrustedRouteCapability(ROUTE_ID, 'SIMULATED');
 
@@ -313,9 +314,31 @@ export async function runP2LocalVerticalSlice(params?: {
     marginPolicyState: openMarginPolicyState,
   };
 
-  // ONLY NOW mark operation SUCCEEDED with verified postconditions
+  // ONLY NOW mark operation SUCCEEDED with verified postconditions & receipts
+  service.recordLegReceipt({
+    operationId: enterOp.operationId,
+    leg: 'spot',
+    signature: spotEnterTx.signature,
+    slot: spotEnterTx.slot,
+    feeLamports: spotEnterTx.feeLamports,
+    actualUsdcDeltaAtomic: spotEnterTx.actualUsdcDeltaAtomic,
+    actualSolDeltaLamports: spotEnterTx.actualSolSwapDeltaLamports,
+    rentLockedLamports: spotEnterTx.netRentLockedLamports,
+    verifiedAtMs: Date.now(),
+  });
+  service.recordLegReceipt({
+    operationId: enterOp.operationId,
+    leg: 'perp',
+    signature: perpEnterTx.signature,
+    slot: perpEnterTx.slot,
+    feeLamports: perpEnterTx.feeLamports,
+    reconciledPerpLots: openPerpPos.signedBaseLots,
+    reconciledCollateralAtomic: openPerpPos.quoteLotCollateral,
+    verifiedAtMs: Date.now(),
+  });
   service.reconcileTerminal(enterOp.operationId, 'SUCCEEDED', 'CONFIRMED', {
     postconditionsVerified: true,
+    receiptVerified: true,
   });
 
   // Update authoritative account state after entry (unrelated wallet balance remains separate)
@@ -325,6 +348,7 @@ export async function runP2LocalVerticalSlice(params?: {
     availableFreeQuoteAtomic: jupiterUsdcAfterEntry,
     authorityState: 'VALID',
     policy: LOCAL_SLICE_POLICY,
+    environment: 'LOCAL_SURFPOOL',
   });
 
   // 6. Paired Exit (EXIT_PAIR): reduceOnly perp close + sell ONLY attributed spot SOL
@@ -438,8 +462,29 @@ export async function runP2LocalVerticalSlice(params?: {
     );
   }
 
+  service.recordLegReceipt({
+    operationId: exitOp.operationId,
+    leg: 'perp',
+    signature: perpExitTx.signature,
+    slot: perpExitTx.slot,
+    feeLamports: perpExitTx.feeLamports,
+    reconciledPerpLots: postExitPerpPos.signedBaseLots,
+    reconciledCollateralAtomic: postExitPerpPos.quoteLotCollateral,
+    verifiedAtMs: Date.now(),
+  });
+  service.recordLegReceipt({
+    operationId: exitOp.operationId,
+    leg: 'spot',
+    signature: spotExitTx.signature,
+    slot: spotExitTx.slot,
+    feeLamports: spotExitTx.feeLamports,
+    actualUsdcDeltaAtomic: spotExitTx.actualUsdcDeltaAtomic,
+    actualSolDeltaLamports: spotExitTx.actualSolSwapDeltaLamports,
+    verifiedAtMs: Date.now(),
+  });
   service.reconcileTerminal(exitOp.operationId, 'SUCCEEDED', 'CONFIRMED', {
     postconditionsVerified: true,
+    receiptVerified: true,
   });
   if (projectUiLabel(exitOp) !== 'SUCCEEDED') {
     throw new Error(`Expected SUCCEEDED uiLabel, got ${projectUiLabel(exitOp)}`);

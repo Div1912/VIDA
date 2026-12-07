@@ -46,15 +46,20 @@ function makeInput(overrides: Partial<DecisionInput> = {}): DecisionInput {
 test('P1.15 (Defect A) competing client keys cannot over-reserve available capital or bypass UNKNOWN exposure', () => {
   const svc = new StrategyApplicationService();
   svc.setAuthoritativeAccountState('acct_reg_1', {
+    ownerId: 'owner_1',
     accountRevision: 1,
     availableFreeQuoteAtomic: 100_000_000n,
     authorityState: 'VALID',
+    policy: POLICY,
+    environment: 'DEVNET_TEST',
   });
+  svc.setTrustedRouteCapability('route_reg', 'EXECUTED_TEST');
 
   // First operation reserves 60 USDC out of 100 USDC
   const first = svc.submitAction({
     clientKey: 'ck_a',
     ownerId: 'owner_1',
+    routeId: 'route_reg',
     canonicalPayloadHash: 'hash_a',
     operationType: 'ENTER_PAIR',
     routeCapabilityStatus: 'EXECUTED_TEST',
@@ -67,6 +72,7 @@ test('P1.15 (Defect A) competing client keys cannot over-reserve available capit
   const second = svc.submitAction({
     clientKey: 'ck_b',
     ownerId: 'owner_1',
+    routeId: 'route_reg',
     canonicalPayloadHash: 'hash_b',
     operationType: 'ENTER_PAIR',
     routeCapabilityStatus: 'EXECUTED_TEST',
@@ -83,6 +89,7 @@ test('P1.15 (Defect A) competing client keys cannot over-reserve available capit
   const third = svc.submitAction({
     clientKey: 'ck_c',
     ownerId: 'owner_1',
+    routeId: 'route_reg',
     canonicalPayloadHash: 'hash_c',
     operationType: 'ENTER_PAIR',
     routeCapabilityStatus: 'EXECUTED_TEST',
@@ -226,15 +233,21 @@ test('P1.19 (Defect E) SIMULATED cannot authorize live path, authoritative state
   const liveSvc = new StrategyApplicationService();
   // Authoritative state says authority is REVOKED and balance is only 20 USDC
   liveSvc.setAuthoritativeAccountState('acct_reg_1', {
+    ownerId: 'owner_1',
     accountRevision: 9,
     availableFreeQuoteAtomic: 20_000_000n,
     authorityState: 'REVOKED',
+    policy: POLICY,
+    environment: 'DEVNET_TEST',
   });
+  liveSvc.setTrustedRouteCapability('route_live_test', 'EXECUTED_TEST');
+  liveSvc.setTrustedRouteCapability('route_sim', 'SIMULATED');
 
   // Caller tries to spoof VALID authority and 100 USDC balance
   const spoofed = liveSvc.submitAction({
     clientKey: 'ck_spoof',
     ownerId: 'owner_1',
+    routeId: 'route_live_test',
     canonicalPayloadHash: 'h_spoof',
     operationType: 'ENTER_PAIR',
     routeCapabilityStatus: 'EXECUTED_TEST',
@@ -248,16 +261,20 @@ test('P1.19 (Defect E) SIMULATED cannot authorize live path, authoritative state
 
   // SIMULATED capability cannot authorize operation in default LIVE_OR_TESTNET mode
   liveSvc.setAuthoritativeAccountState('acct_reg_1', {
+    ownerId: 'owner_1',
     accountRevision: 10,
     availableFreeQuoteAtomic: 100_000_000n,
     authorityState: 'VALID',
+    policy: POLICY,
+    environment: 'DEVNET_TEST',
   });
   const simBlocked = liveSvc.submitAction({
     clientKey: 'ck_sim',
     ownerId: 'owner_1',
+    routeId: 'route_sim',
     canonicalPayloadHash: 'h_sim',
     operationType: 'ENTER_PAIR',
-    routeCapabilityStatus: 'SIMULATED',
+    routeCapabilityStatus: 'EXECUTED_TEST',
     decisionInput: makeInput(),
   });
   assert.equal(simBlocked.httpStatus, 422);
@@ -270,13 +287,18 @@ test('P1.19 (Defect E) SIMULATED cannot authorize live path, authoritative state
     executionContext: 'ISOLATED_SIMULATION',
   });
   simSvc.setAuthoritativeAccountState('acct_reg_1', {
+    ownerId: 'owner_1',
     accountRevision: 1,
     availableFreeQuoteAtomic: 100_000_000n,
     authorityState: 'VALID',
+    policy: POLICY,
+    environment: 'ISOLATED_SIMULATION',
   });
+  simSvc.setTrustedRouteCapability('route_sim', 'SIMULATED');
   const simAllowed = simSvc.submitAction({
     clientKey: 'ck_sim_iso',
     ownerId: 'owner_1',
+    routeId: 'route_sim',
     canonicalPayloadHash: 'h_sim_iso',
     operationType: 'ENTER_PAIR',
     routeCapabilityStatus: 'SIMULATED',

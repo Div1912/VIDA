@@ -38,16 +38,21 @@ function makeDecisionInput(overrides: Partial<DecisionInput> = {}): DecisionInpu
 }
 
 test('P1.9 service returns HTTP 200 with submitted:false and no operation when decision is BLOCKED or ABSTAIN', () => {
-  const svc = new StrategyApplicationService();
+  const svc = new StrategyApplicationService(undefined, { executionContext: 'ISOLATED_SIMULATION' });
   svc.setAuthoritativeAccountState('acct_svc_1', {
+    ownerId: 'owner_1',
     accountRevision: 1,
     availableFreeQuoteAtomic: 100_000_000n,
     authorityState: 'VALID',
+    policy: POLICY,
+    environment: 'ISOLATED_SIMULATION',
   });
+  svc.setTrustedRouteCapability('route_sim', 'SIMULATED');
 
   const blocked = svc.submitAction({
     clientKey: 'svc_blocked_1',
     ownerId: 'owner_1',
+    routeId: 'route_sim',
     canonicalPayloadHash: 'p_1',
     operationType: 'ENTER_PAIR',
     routeCapabilityStatus: 'SIMULATED',
@@ -65,6 +70,7 @@ test('P1.9 service returns HTTP 200 with submitted:false and no operation when d
   const abstained = svc.submitAction({
     clientKey: 'svc_abstain_1',
     ownerId: 'owner_1',
+    routeId: 'route_sim',
     canonicalPayloadHash: 'p_2',
     operationType: 'ENTER_PAIR',
     routeCapabilityStatus: 'SIMULATED',
@@ -81,13 +87,17 @@ test('P1.9 service returns HTTP 200 with submitted:false and no operation when d
 test('P1.10 unproven route capability fails closed even when policy decision allows', () => {
   const svc = new StrategyApplicationService();
   svc.setAuthoritativeAccountState('acct_svc_1', {
+    ownerId: 'owner_1',
     accountRevision: 1,
     availableFreeQuoteAtomic: 100_000_000n,
     authorityState: 'VALID',
+    policy: POLICY,
+    environment: 'DEVNET_TEST',
   });
   const res = svc.submitAction({
     clientKey: 'svc_unproven_1',
     ownerId: 'owner_1',
+    routeId: 'route_unproven',
     canonicalPayloadHash: 'p_3',
     operationType: 'ENTER_PAIR',
     routeCapabilityStatus: 'UNVERIFIED',
@@ -105,15 +115,20 @@ test('P1.10 unproven route capability fails closed even when policy decision all
 test('P1.11 service idempotent replay, 409 payload conflict, UNKNOWN projection, and withdrawal payout check', () => {
   const svc = new StrategyApplicationService();
   svc.setAuthoritativeAccountState('acct_svc_1', {
+    ownerId: 'owner_1',
     accountRevision: 1,
     availableFreeQuoteAtomic: 100_000_000n,
     authorityState: 'VALID',
+    policy: POLICY,
+    environment: 'DEVNET_TEST',
   });
+  svc.setTrustedRouteCapability('route_test', 'EXECUTED_TEST');
   const input = makeDecisionInput({ userInstructionText: 'Cap slippage at 25 bps' });
 
   const first = svc.submitAction({
     clientKey: 'svc_ok_1',
     ownerId: 'owner_1',
+    routeId: 'route_test',
     canonicalPayloadHash: 'payload_v1',
     operationType: 'ENTER_PAIR',
     routeCapabilityStatus: 'EXECUTED_TEST',
@@ -132,6 +147,7 @@ test('P1.11 service idempotent replay, 409 payload conflict, UNKNOWN projection,
   const replay = svc.submitAction({
     clientKey: 'svc_ok_1',
     ownerId: 'owner_1',
+    routeId: 'route_test',
     canonicalPayloadHash: 'payload_v1',
     operationType: 'ENTER_PAIR',
     routeCapabilityStatus: 'EXECUTED_TEST',
@@ -148,6 +164,7 @@ test('P1.11 service idempotent replay, 409 payload conflict, UNKNOWN projection,
   const conflict = svc.submitAction({
     clientKey: 'svc_ok_1',
     ownerId: 'owner_1',
+    routeId: 'route_test',
     canonicalPayloadHash: 'payload_v2_different',
     operationType: 'ENTER_PAIR',
     routeCapabilityStatus: 'EXECUTED_TEST',
@@ -157,8 +174,15 @@ test('P1.11 service idempotent replay, 409 payload conflict, UNKNOWN projection,
   assert.equal(conflict.retryClassification, 'NEVER');
   assert.ok(conflict.reasonCodes.includes('IDEMPOTENCY_PAYLOAD_MISMATCH'));
 
-  // Confirmed + reconciled transitions cleanly
-  const finalOp = svc.reconcileTerminal(first.operation.operationId, 'SUCCEEDED', 'FINALIZED');
+  // Confirmed + reconciled paired legs & postconditions transition cleanly
+  svc.markLegSigned(first.operation.operationId, 'spot', 'spot_sig_p1_11');
+  svc.markLegSubmitted(first.operation.operationId, 'spot', 'FINALIZED');
+  svc.markLegSigned(first.operation.operationId, 'perp', 'perp_sig_p1_11');
+  svc.markLegSubmitted(first.operation.operationId, 'perp', 'FINALIZED');
+  const finalOp = svc.reconcileTerminal(first.operation.operationId, 'SUCCEEDED', 'FINALIZED', {
+    postconditionsVerified: true,
+    receiptVerified: true,
+  });
   assert.equal(projectUiLabel(finalOp), 'SUCCEEDED');
   assert.equal(svc.getReservedQuote('acct_svc_1'), 0n);
 

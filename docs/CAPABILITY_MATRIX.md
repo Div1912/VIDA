@@ -29,12 +29,12 @@ These levels are evidence labels, not an automatic ladder to production permissi
 | C06 | Venue collateral withdrawal | DOCUMENTED | Actual authority, queue/drop conditions, payout reconciliation; https://docs.phoenix.trade/phoenix/collateral-and-accounts/collateral |
 | C07 | Atomic paired execution | UNVERIFIED | Hypothesis only: combined execution and explicit final-state checks; partial/no-op/stale-state adverse cases |
 | C08 | Phoenix public devnet or local program artifacts | UNVERIFIED | Confirm supported environment and exact program artifacts; do not invent a network |
-| C09 | Wallet signing and transaction serialization | UNVERIFIED | Real supported wallet or instrumented test signer through normal UI flow; denied signature and expired transaction cases |
+| C09 | Wallet signing and transaction serialization | SIMULATED (instrumented WebCrypto Wallet Standard UI E2E; live extension unverified) | `@wallet-standard/app@1.1.1` + `@solana/wallet-standard-features@1.5.0` wired to unsigned `@solana/kit` transactions verified Ed25519 + message-byte-for-byte server-side; Chromium E2E passed (`tests/e2e/trade-ui.spec.ts`) covering connect, approve, decline, and recovery. No Phantom/Solflare extension installed locally to verify extension popup/custom-RPC behavior. |
 | C10 | Hyperliquid native agent actions | DOCUMENTED | Exact action scope, fresh signer/nonce handling, revoked permissions, real account address; https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint |
 | C11 | Hyperliquid account modes | DOCUMENTED | Mode-aware balance normalization and margin reconciliation; https://hyperliquid.gitbook.io/hyperliquid-docs/trading/account-abstraction-modes |
 | C12 | Hyperliquid route in permitted test environment | UNVERIFIED | Exact spot/perp markets, permissions, account funding and full exit/withdraw capability |
 | C13 | Solana + Hyperliquid coordination | UNVERIFIED | Persisted intents and compensation with actual fill/timeout evidence; no cross-chain rollback claim |
-| C14 | Full Trade lifecycle | NOT_BUILT | P2/P3 normal user path with planning, approval, signing, execution and reconciliation |
+| C14 | Full Trade lifecycle | SIMULATED (local Surfpool P3 UI/API/SQLite app; deployed P0/P2 BLOCKED) | 7-screen Next.js Trade app (`app/`, `components/trade-terminal.tsx`), `VidaSqliteStore` (`node:sqlite`), non-fixture user wallet Phoenix onboarding, unsigned tx signing, ReduceOnly close, and complete strategy collateral withdrawal (`4/4` `npm run test:surfpool`, `1/1` Playwright E2E). |
 | C15 | Full Managed lifecycle | NOT_BUILT | P4/P5 deposit, mandate, managed action, recovery, withdrawal and payout |
 | C16 | End-user demand and economic viability | NOT_VALIDATED | Separate trader/depositor evidence, complete costs and size/capacity evaluation |
 | C17 | VIDA managed custody and program integration | UNVERIFIED | Full deposit-trade-recovery-withdraw path and absence of alternate unauthorized paths; P4/P5 proof, not inferred from C05 |
@@ -46,15 +46,15 @@ These levels are evidence labels, not an automatic ladder to production permissi
 | Work environment / OS | Windows (WSL2 Ubuntu available; no Rust/Solana/Anchor installed) |
 | Antigravity surface and version | Antigravity IDE |
 | Node / package manager / runtime | Node `v24.15.0`, npm `11.12.1` (`package-lock.json`) |
-| Frontend and API framework | Not selected (deferred until route blockers resolved) |
-| Solana client and wallet integration | `@solana/kit` `8.6.0` (lockfile), `@solana/sysvars` `8.6.0` (devnet RPC + finalized CLI test-keypair SOL transfer verified; programmatic browser-wallet handoff boundary `src/wallet/wallet-handoff.ts` tested offline & against Surfpool signer; live browser-extension DOM signing UI not built) |
+| Frontend and API framework | `next@15.5.12`, `react@19.3.1`, `react-dom@19.3.1`, `tailwindcss@4.3.5`, `lucide-react@1.88.0`, `node:sqlite` (built-in ACID WAL) |
+| Solana client and wallet integration | `@solana/kit@8.6.0`, `@solana/sysvars@8.6.0`, `@wallet-standard/app@1.1.1`, `@solana/wallet-standard-features@1.5.0` (unsigned `compileTransaction` + server `verifySignedTransactionAgainstPrepared`; instrumented WebCrypto E2E passed; live Phantom/Solflare extension not present) |
 | Jupiter API schema/version | Swap V2 `https://api.jup.ag/swap/v2/order` & `/build` (verified mainnet HTTP 200; no devnet spot qualification) |
 | Phoenix SDK exact version and program identity | `@ellipsis-labs/rise` `0.13.0` (lockfile, dedupes `@solana/kit@8.6.0`, MIT, `engines.bun: >=1.4.4`, imports/derives PDAs in Node `v24.15.0`; Legacy `@ellipsis-labs/phoenix-sdk` excluded). Localnet fixture program IDs: `phoenixEternal` `EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih`, `ember` `EMBERpYNE6ehWmXymZZS2skiFmCa9V5dp14e1iduM5qy` |
 | Rust / program framework / test runtime | Not installed (WSL2 Ubuntu path available for P4) |
 | Hyperliquid SDK/API and account modes | P6 qualification; do not preinstall |
 | Dependency override and rationale | None |
 | Lockfile owner | Implementation owner |
-| Validation evidence | `npm run typecheck` (exit `0`), `npm test` (`26/26` P1 + P2 regression tests), `npm run test:surfpool` (`3/3` Surfpool integration tests), `npx tsx scripts/p2-local-vertical-slice.ts` (corrected local slice + 150-slot withdrawal), `p0-devnet-transport.ts` finalized transfer `5LvaYy...WiHe9S`; Phoenix Devnet null & Vite/browser UI not built (2026-12-07) |
+| Validation evidence | `npm run typecheck` (exit `0`), `npm test` (`31/31` P1 + P2/P3 offline safety tests), `npm run build` (Next.js production build), `npm run test:surfpool` (`4/4` Surfpool tests), `npm run test:e2e` (`1/1` Playwright WebCrypto E2E), Antigravity browser check on `127.0.0.1:3000`; Phoenix Devnet null & live extension absent (2026-12-07) |
 
 For each selected dependency record: official publisher/source, exact version or immutable revision, exports actually used, peers, supported runtime, license, reproducible install command, proof command and evidence ID. Verify wallet signing and serialization after any relevant change. Check the dependency graph for incompatible duplicate client versions; an override is not proof of compatibility.
 
@@ -72,4 +72,4 @@ Requalify affected rows when package/program/API, account mode, supported networ
 
 | C20 | Surfpool 1.9.0 local mainnet-fork (`http://127.0.0.1:8899`) | SIMULATED (Jupiter spot executed; Phoenix blocked by external co-signer/keeper) | Jupiter V2 `/build` `SOL <-> USDC` swaps confirmed & reconciled locally (`56fX9j...xUo7C`, `4J2CYT...jVSBc`). Unmodified Phoenix mainnet-fork requires external onboarding co-signer `EzkM8Y...2P4Z` & spline `oracleAuthority` `8wTcJd...CMidR`. |
 
-| C21 | P2 local Surfpool vertical slice (`Jupiter V2 + Phoenix @ellipsis-labs/rise`) | SIMULATED (local Surfpool 1.9.0; deployed P0/P2 remain BLOCKED) | Corrected `ENTER_PAIR` (`USDC -> SOL` + `-16` lots SOL-PERP short sized from `161,103,243` swap lamports, `3t1quU...`, `4FLQ5n...`), `EXIT_PAIR` (`ReduceOnly` + attributed-only spot sell, `4vL2EB...`, `42VVAT...`, `finalPerpBaseLots: 0`, `finalLifecycle: CLOSED`), 150-slot withdrawal cooldown (`5uKvwQ...`, `1,000,000` `fakeUsdc` `PAID`), and fail-closed service/partial-failure/wallet-rejection tests (`26/26` `npm test`, `3/3` `npm run test:surfpool`). Uses local fixture authorities and distinct `EPjFW...`/`CN3tY...` mints. |
+| C21 | P2/P3 local Surfpool Trade slice & full withdrawal (`Jupiter V2 + Phoenix @ellipsis-labs/rise`) | SIMULATED (local Surfpool 1.9.0; deployed P0/P2 remain BLOCKED) | `31/31` `npm test`, `4/4` `npm run test:surfpool` (`S2.1`–`S2.4`), `1/1` Playwright `npm run test:e2e`. Non-fixture wallet onboarding, unsigned user txs, ReduceOnly close, attributable strategy collateral withdrawal after 150-slot cooldown, `ReconciledSettlementBreakdown`, and SQLite restart recovery verified locally. |

@@ -1,9 +1,14 @@
+import { createHash } from 'node:crypto';
 import {
   address,
   AccountRole,
   type Instruction,
   type TransactionSigner,
 } from '@solana/kit';
+import {
+  prepareUnsignedTransaction,
+  type PreparedUnsignedTransaction,
+} from './solana-tx-verify.js';
 import type {
   LocalSolanaTransport,
   ParsedTransactionReceipt,
@@ -21,10 +26,12 @@ interface JupIx {
 }
 
 export interface JupiterSwapQuote {
+  readonly quoteId: string;
   readonly inputMint: string;
   readonly outputMint: string;
   readonly inAmountAtomic: bigint;
   readonly expectedOutAmountAtomic: bigint;
+  readonly slippageBps: number;
   readonly instructions: readonly Instruction[];
   readonly altAddresses: readonly ReturnType<typeof address>[];
   readonly quotedAtMs: number;
@@ -151,11 +158,21 @@ export class JupiterSpotAdapter {
   }): Promise<JupiterSwapQuote> {
     assertSpotDirection(params.intent, params.inputMint, params.outputMint);
 
-    // Restrict local Surfpool routes to direct Raydium CLMM / Meteora DLMM pools (avoids prop-AMM slot-age checks and Whirlpool tick-array drift on forked state)
-    const url = `https://api.jup.ag/swap/v2/build?inputMint=${params.inputMint}&outputMint=${params.outputMint}&amount=${params.amountAtomic.toString()}&taker=${params.taker}&dexes=Raydium%20CLMM,Meteora%20DLMM&onlyDirectRoutes=true&slippageBps=${params.slippageBps}`;
-    const res = await fetch(url);
-    if (!res.ok) {
-      throw new Error(`Jupiter /swap/v2/build failed: ${res.status} ${await res.text()}`);
+    // Restrict local Surfpool routes to constant-product Raydium AMM pools (avoids prop-AMM slot-age checks and CLMM tick-array drift on forked state)
+    const url = `https://api.jup.ag/swap/v2/build?inputMint=${params.inputMint}&outputMint=${params.outputMint}&amount=${params.amountAtomic.toString()}&taker=${params.taker}&dexes=Raydium&onlyDirectRoutes=true&slippageBps=${params.slippageBps}`;
+    let res: Response | null = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      res = await fetch(url);
+      if (res.ok) break;
+      if (res.status !== 429 && res.status < 500) {
+        throw new Error(`Jupiter /swap/v2/build failed: ${res.status} ${await res.text()}`);
+      }
+      const retryAfter = Number(res.headers.get('retry-after') ?? '0');
+      const waitMs = retryAfter > 0 ? retryAfter * 1000 : 1200 * (attempt + 1);
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+    if (!res || !res.ok) {
+      throw new Error(`Jupiter /swap/v2/build failed: ${res?.status ?? 'no_response'} ${res ? await res.text() : ''}`);
     }
     const build = (await res.json()) as {
       inAmount: string;
@@ -180,15 +197,63 @@ export class JupiterSpotAdapter {
       address(k),
     );
     const now = Date.now();
+    const quoteId = `jup_${createHash('sha256')
+      .update(`${params.taker}:${params.inputMint}:${params.outputMint}:${build.inAmount}:${build.outAmount}:${now}`)
+      .digest('hex')
+      .slice(0, 16)}`;
     return {
+      quoteId,
       inputMint: params.inputMint,
       outputMint: params.outputMint,
       inAmountAtomic: BigInt(build.inAmount),
       expectedOutAmountAtomic: BigInt(build.outAmount),
+      slippageBps: params.slippageBps,
       instructions,
       altAddresses,
       quotedAtMs: now,
       expiresAtMs: now + 30_000,
+    };
+  }
+
+  /**
+   * Prepare an UNSIGNED Jupiter swap transaction owned & fee-paid by the user's browser wallet.
+   * Contains ZERO fixture private key signatures.
+   */
+  async prepareUnsignedSwap(
+    feePayer: string,
+    quote: JupiterSwapQuote,
+  ): Promise<PreparedUnsignedTransaction> {
+    return prepareUnsignedTransaction({
+      transport: this.transport,
+      feePayer,
+      instructions: quote.instructions,
+      altAddresses: quote.altAddresses,
+    });
+  }
+
+  async broadcastAndReconcileVerifiedSwap(params: {
+    owner: ReturnType<typeof address>;
+    wireBase64: string;
+    signature: string;
+    quote: JupiterSwapQuote;
+  }): Promise<SpotFillReconciliation> {
+    const tx = await this.transport.broadcastAndConfirm(params.wireBase64, params.signature);
+    const receipt = await this.transport.getParsedTransactionReceipt(tx.signature);
+    const extracted = extractSpotFillFromReceipt({
+      owner: params.owner,
+      inputMint: params.quote.inputMint,
+      outputMint: params.quote.outputMint,
+      receipt,
+    });
+    const walletSolBalanceAfter = await this.transport.getSolBalance(params.owner);
+    return {
+      ...tx,
+      inputMint: params.quote.inputMint,
+      outputMint: params.quote.outputMint,
+      actualUsdcDeltaAtomic: extracted.actualUsdcDeltaAtomic,
+      actualSolSwapDeltaLamports: extracted.actualSolSwapDeltaLamports,
+      netRentLockedLamports: extracted.netRentLockedLamports,
+      walletSolBalanceAfter,
     };
   }
 

@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
+import type { VidaSqliteStore } from '../persistence/sqlite-store.js';
 import type {
   DecisionInput,
   IntentSpec,
   OperationRecord,
+  PersistedLegReceipt,
   StrategyDecision,
   WithdrawalRecord,
 } from './types.js';
@@ -24,6 +26,8 @@ export function hashDecisionInput(input: DecisionInput): string {
     productMode: input.productMode,
     controlMode: input.controlMode,
     operationType: input.operationType ?? 'ENTER_PAIR',
+    environment: input.environment ?? 'ISOLATED_SIMULATION',
+    routeId: input.routeId ?? '',
     dataFreshness: input.dataFreshness,
     authorityState: input.authorityState,
     automationState: input.automationState,
@@ -32,6 +36,7 @@ export function hashDecisionInput(input: DecisionInput): string {
     availableFreeQuoteAtomic: input.availableFreeQuoteAtomic.toString(),
     expectedFundingBps: input.expectedFundingBps.toString(),
     requestedSlippageBps: input.requestedSlippageBps.toString(),
+    quoteId: input.quoteId ?? '',
     userInstructionText: input.userInstructionText,
     userPaused: input.userPaused,
   });
@@ -59,7 +64,6 @@ export function evaluateStrategyDecision(input: DecisionInput): StrategyDecision
         reasons.push('AUTOMATION_OR_USER_PAUSED');
       }
     } else if (input.controlMode === 'DELEGATED') {
-      // Delegated automation cannot masquerade as owner-authorized exit/recovery when paused
       status = 'BLOCKED';
       reasons.push('DELEGATED_BLOCKED_WHILE_PAUSED');
     }
@@ -125,14 +129,76 @@ export function evaluateStrategyDecision(input: DecisionInput): StrategyDecision
 }
 
 /**
- * Coordinator enforcing idempotency, aggregate reservations, and fail-closed authorization.
+ * Durable-capable coordinator enforcing idempotency, aggregate reservations,
+ * strict terminal postconditions, and unresolved partial-execution safety.
  */
 export class OperationCoordinator {
   private readonly operationsById = new Map<string, OperationRecord>();
   private readonly idempotencyIndex = new Map<string, string>();
   private readonly reservedByAccount = new Map<string, bigint>();
   private readonly withdrawalsById = new Map<string, WithdrawalRecord>();
+  private readonly receiptsByOpId = new Map<string, PersistedLegReceipt[]>();
   private seq = 0;
+
+  constructor(private readonly options?: { store?: VidaSqliteStore }) {
+    if (options?.store) {
+      this.restoreFromStore(options.store);
+    }
+  }
+
+  private restoreFromStore(store: VidaSqliteStore): void {
+    this.seq = store.getSeq();
+    for (const op of store.loadAllOperationsRaw()) {
+      this.operationsById.set(op.operationId, op);
+      this.idempotencyIndex.set(op.idempotencyKey, op.operationId);
+    }
+    for (const [acct, reserved] of store.loadAllReservations()) {
+      this.reservedByAccount.set(acct, reserved);
+    }
+    for (const w of store.loadAllWithdrawals()) {
+      this.withdrawalsById.set(w.withdrawalId, w);
+    }
+    for (const r of store.loadLegReceipts()) {
+      const list = this.receiptsByOpId.get(r.operationId) ?? [];
+      list.push(r);
+      this.receiptsByOpId.set(r.operationId, list);
+    }
+  }
+
+  private persistOperation(op: OperationRecord, nextReserved?: bigint): void {
+    const store = this.options?.store;
+    if (!store) return;
+    store.runInTransaction(() => {
+      store.saveSeq(this.seq);
+      store.saveOperation(op);
+      if (nextReserved !== undefined) {
+        store.saveReservedQuote(op.accountId, nextReserved);
+      }
+    });
+  }
+
+  getOperation(operationId: string): OperationRecord | undefined {
+    return this.operationsById.get(operationId);
+  }
+
+  listOperations(accountId?: string): OperationRecord[] {
+    const all = Array.from(this.operationsById.values());
+    const filtered = accountId ? all.filter((o) => o.accountId === accountId) : all;
+    return filtered.sort((a, b) => b.createdAtMs - a.createdAtMs);
+  }
+
+  listReceipts(operationId: string): PersistedLegReceipt[] {
+    return [...(this.receiptsByOpId.get(operationId) ?? [])];
+  }
+
+  getWithdrawal(withdrawalId: string): WithdrawalRecord | undefined {
+    return this.withdrawalsById.get(withdrawalId);
+  }
+
+  listWithdrawals(accountId?: string): WithdrawalRecord[] {
+    const all = Array.from(this.withdrawalsById.values());
+    return accountId ? all.filter((w) => w.accountId === accountId) : all;
+  }
 
   getReservedQuote(accountId: string): bigint {
     return this.reservedByAccount.get(accountId) ?? 0n;
@@ -140,7 +206,13 @@ export class OperationCoordinator {
 
   hasUnresolvedUnknownExposure(accountId: string): boolean {
     for (const op of this.operationsById.values()) {
-      if (op.accountId === accountId && op.txLifecycle === 'UNKNOWN') {
+      if (
+        op.accountId === accountId &&
+        (op.txLifecycle === 'UNKNOWN' ||
+          op.spotTxLifecycle === 'UNKNOWN' ||
+          op.perpTxLifecycle === 'UNKNOWN' ||
+          op.hasUnresolvedEffects)
+      ) {
         return true;
       }
     }
@@ -171,10 +243,13 @@ export class OperationCoordinator {
       return existing;
     }
 
-    if (intent.operationType === 'ENTER_PAIR' && this.hasUnresolvedUnknownExposure(intent.accountId)) {
+    if (
+      intent.operationType === 'ENTER_PAIR' &&
+      this.hasUnresolvedUnknownExposure(intent.accountId)
+    ) {
       throw new DomainConflictError(
         'UNRESOLVED_UNKNOWN_EXPOSURE',
-        'Cannot authorize new entry while an unresolved UNKNOWN operation exists on this account',
+        'Cannot authorize new entry while an unresolved UNKNOWN or partial operation exists on this account',
       );
     }
 
@@ -189,6 +264,7 @@ export class OperationCoordinator {
       }
     }
 
+    const nowMs = Date.now();
     this.seq += 1;
     const operationId = `op_${this.seq}`;
     const op: OperationRecord = {
@@ -197,25 +273,60 @@ export class OperationCoordinator {
       ownerId: intent.ownerId,
       accountId: intent.accountId,
       operationType: intent.operationType,
+      routeId: intent.routeId ?? 'unspecified',
+      environment: intent.environment ?? 'ISOLATED_SIMULATION',
       canonicalPayloadHash: intent.canonicalPayloadHash,
       decisionHash: decision.inputConstraintHash,
       accountRevision: decision.accountRevision,
       policyVersion: decision.policyVersion,
       reservedQuoteAtomic: intent.reservedQuoteAtomic,
+      quoteId: intent.quoteId,
+      quoteExpiresAtMs: intent.quoteExpiresAtMs,
+      maxSlippageBps: intent.maxSlippageBps,
       lifecycle: 'READY',
       txLifecycle: 'NOT_SUBMITTED',
       spotTxLifecycle: 'NOT_SUBMITTED',
       perpTxLifecycle: 'NOT_SUBMITTED',
       spotOrderLifecycle: 'NOT_SUBMITTED',
       perpOrderLifecycle: 'NOT_SUBMITTED',
+      spotReceiptVerified: false,
+      perpReceiptVerified: false,
+      hasUnresolvedEffects: false,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
     };
 
+    const nextReserved = currentReserved + intent.reservedQuoteAtomic;
     this.operationsById.set(operationId, op);
     this.idempotencyIndex.set(idemKey, operationId);
-    this.reservedByAccount.set(
-      intent.accountId,
-      currentReserved + intent.reservedQuoteAtomic,
-    );
+    this.reservedByAccount.set(intent.accountId, nextReserved);
+    this.persistOperation(op, nextReserved);
+    return op;
+  }
+
+  /**
+   * Persist compiled unsigned message bytes before presenting to wallet for signing.
+   */
+  recordPreparedMessage(
+    operationId: string,
+    leg: 'spot' | 'perp' | 'withdraw' | 'deposit' | 'recovery_spot',
+    messageBytesB64: string,
+  ): OperationRecord {
+    const op = this.operationsById.get(operationId);
+    if (!op) throw new Error(`Unknown operation ${operationId}`);
+    if (leg === 'spot') {
+      op.preparedSpotMessageB64 = messageBytesB64;
+    } else if (leg === 'perp') {
+      op.preparedPerpMessageB64 = messageBytesB64;
+    } else if (leg === 'withdraw') {
+      op.preparedWithdrawMessageB64 = messageBytesB64;
+    } else if (leg === 'deposit') {
+      op.preparedDepositMessageB64 = messageBytesB64;
+    } else {
+      op.preparedRecoveryMessageB64 = messageBytesB64;
+    }
+    op.updatedAtMs = Date.now();
+    this.persistOperation(op);
     return op;
   }
 
@@ -229,6 +340,8 @@ export class OperationCoordinator {
       throw new DomainConflictError('EMPTY_SIGNATURE', 'Signature is required');
     }
     op.txSignature = txSignature;
+    op.updatedAtMs = Date.now();
+    this.persistOperation(op);
     return op;
   }
 
@@ -250,6 +363,8 @@ export class OperationCoordinator {
     } else {
       op.perpTxSignature = signature;
     }
+    op.updatedAtMs = Date.now();
+    this.persistOperation(op);
     return op;
   }
 
@@ -271,6 +386,7 @@ export class OperationCoordinator {
     if (txLifecycle === 'UNKNOWN') {
       op.lifecycle = 'RECONCILING';
       op.txLifecycle = 'UNKNOWN';
+      op.hasUnresolvedEffects = true;
     } else {
       if (op.lifecycle === 'READY') {
         op.lifecycle = 'RUNNING';
@@ -284,11 +400,47 @@ export class OperationCoordinator {
         op.txLifecycle = 'CONFIRMED';
       }
     }
+    op.updatedAtMs = Date.now();
+    this.persistOperation(op);
     return op;
   }
 
   /**
-   * Mark an operation UNKNOWN on timeout/transport ambiguity.
+   * Persist verified on-chain fill/position receipt for a leg.
+   */
+  recordLegReceipt(receipt: PersistedLegReceipt): OperationRecord {
+    const op = this.operationsById.get(receipt.operationId);
+    if (!op) throw new Error(`Unknown operation ${receipt.operationId}`);
+
+    const list = this.receiptsByOpId.get(receipt.operationId) ?? [];
+    list.push(receipt);
+    this.receiptsByOpId.set(receipt.operationId, list);
+
+    if (receipt.leg === 'spot') {
+      op.spotReceiptVerified = true;
+      if (receipt.actualSolDeltaLamports !== undefined) {
+        op.reconciledSpotAtoms = receipt.actualSolDeltaLamports;
+      }
+    } else if (receipt.leg === 'perp') {
+      op.perpReceiptVerified = true;
+      if (receipt.reconciledPerpLots !== undefined) {
+        op.reconciledPerpLots = receipt.reconciledPerpLots;
+      }
+    }
+    op.updatedAtMs = Date.now();
+
+    const store = this.options?.store;
+    if (store) {
+      store.runInTransaction(() => {
+        store.saveLegReceipt(receipt);
+        store.saveOperation(op);
+      });
+    }
+    return op;
+  }
+
+  /**
+   * Mark an operation UNKNOWN on timeout/transport ambiguity or partial failure.
    * Reservation remains held; blind replay as a new operation is blocked.
    */
   markOutcomeUnknown(operationId: string, errorCode: string): OperationRecord {
@@ -296,118 +448,279 @@ export class OperationCoordinator {
     if (!op) throw new Error(`Unknown operation ${operationId}`);
     op.lifecycle = 'RECONCILING';
     op.txLifecycle = 'UNKNOWN';
+    op.hasUnresolvedEffects = true;
     op.lastErrorCode = errorCode;
+    op.updatedAtMs = Date.now();
+    this.persistOperation(op);
     return op;
   }
 
   /**
-   * Reconcile a confirmed or failed operation and release its reservation once terminal.
-   * Refuses SUCCEEDED without confirmed/finalized transport evidence and postconditions.
+   * Resolve an interrupted/partial operation after explicit recovery unwind/completion.
    */
-  reconcileTerminal(
+  resolveUnresolvedOperation(
     operationId: string,
-    outcome: 'SUCCEEDED' | 'FAILED' | 'CANCELED',
-    txLifecycle: OperationRecord['txLifecycle'],
-    evidence?: { txSignature?: string; postconditionsVerified?: boolean },
+    params: {
+      outcome: 'SUCCEEDED' | 'FAILED';
+      recoveryReceipt?: PersistedLegReceipt;
+      summaryCode?: string;
+    },
   ): OperationRecord {
     const op = this.operationsById.get(operationId);
     if (!op) throw new Error(`Unknown operation ${operationId}`);
-    if (op.lifecycle === 'SUCCEEDED' || op.lifecycle === 'FAILED' || op.lifecycle === 'CANCELED') {
-      return op;
+    if (!params.recoveryReceipt) {
+      throw new DomainConflictError(
+        'RECOVERY_RECEIPT_REQUIRED',
+        'Resolving an incomplete operation requires a verified recovery transaction receipt',
+      );
     }
 
-    if (outcome === 'SUCCEEDED') {
-      if (evidence?.postconditionsVerified === false) {
-        throw new DomainConflictError(
-          'POSTCONDITIONS_NOT_RECONCILED',
-          'Cannot mark operation SUCCEEDED before post-execution position and balance reconciliation',
-        );
-      }
-      const usesPerLegTracking =
-        op.spotTxLifecycle !== 'NOT_SUBMITTED' || op.perpTxLifecycle !== 'NOT_SUBMITTED';
-      if (
-        usesPerLegTracking &&
-        (op.operationType === 'ENTER_PAIR' || op.operationType === 'EXIT_PAIR')
-      ) {
-        const spotOk =
-          op.spotTxLifecycle === 'CONFIRMED' || op.spotTxLifecycle === 'FINALIZED';
-        const perpOk =
-          op.perpTxLifecycle === 'CONFIRMED' || op.perpTxLifecycle === 'FINALIZED';
-        if (!spotOk || !perpOk) {
-          throw new DomainConflictError(
-            'PAIR_LEG_NOT_CONFIRMED',
-            'Cannot mark paired operation SUCCEEDED until both spot and perp legs are confirmed',
-          );
-        }
-      }
-      const hasConfirm = txLifecycle === 'CONFIRMED' || txLifecycle === 'FINALIZED';
-      const sig =
-        evidence?.txSignature ?? op.txSignature ?? op.spotTxSignature ?? op.perpTxSignature;
-      if (!hasConfirm || (evidence !== undefined && !sig)) {
-        throw new DomainConflictError(
-          'UNCONFIRMED_SUCCEEDED_REJECTED',
-          'Cannot mark operation SUCCEEDED without CONFIRMED/FINALIZED finality',
-        );
-      }
-      if (evidence?.txSignature) {
-        op.txSignature = evidence.txSignature;
-      }
-    }
+    const list = this.receiptsByOpId.get(operationId) ?? [];
+    list.push(params.recoveryReceipt);
+    this.receiptsByOpId.set(operationId, list);
 
-    op.lifecycle = outcome;
-    op.txLifecycle = txLifecycle;
+    op.hasUnresolvedEffects = false;
+    op.lifecycle = params.outcome;
+    op.txLifecycle = 'CONFIRMED';
+    if (params.summaryCode) {
+      op.lastErrorCode = params.summaryCode;
+    }
+    op.updatedAtMs = Date.now();
+
     const currentReserved = this.getReservedQuote(op.accountId);
     const nextReserved =
       currentReserved > op.reservedQuoteAtomic
         ? currentReserved - op.reservedQuoteAtomic
         : 0n;
     this.reservedByAccount.set(op.accountId, nextReserved);
+
+    const store = this.options?.store;
+    if (store) {
+      store.runInTransaction(() => {
+        store.saveLegReceipt(params.recoveryReceipt!);
+        store.saveOperation(op);
+        store.saveReservedQuote(op.accountId, nextReserved);
+      });
+    }
+    return op;
+  }
+
+  /**
+   * Reconcile terminal state and release reservations ONLY when strict postconditions,
+   * receipts, and unresolved-effects checks pass.
+   */
+  reconcileTerminal(
+    operationId: string,
+    outcome: 'SUCCEEDED' | 'FAILED' | 'CANCELED',
+    txLifecycle: OperationRecord['txLifecycle'],
+    evidence?: {
+      txSignature?: string;
+      postconditionsVerified?: boolean;
+      receiptVerified?: boolean;
+      unresolvedCapitalResolved?: boolean;
+    },
+  ): OperationRecord {
+    const op = this.operationsById.get(operationId);
+    if (!op) throw new Error(`Unknown operation ${operationId}`);
+    if (op.lifecycle === 'SUCCEEDED' || op.lifecycle === 'CANCELED') {
+      return op;
+    }
+    if (op.lifecycle === 'FAILED' && !op.hasUnresolvedEffects) {
+      return op;
+    }
+
+    const spotConfirmed =
+      op.spotTxLifecycle === 'CONFIRMED' || op.spotTxLifecycle === 'FINALIZED';
+    const perpConfirmed =
+      op.perpTxLifecycle === 'CONFIRMED' || op.perpTxLifecycle === 'FINALIZED';
+    const legInFlightOrUnknown =
+      op.spotTxLifecycle === 'SUBMITTED' ||
+      op.spotTxLifecycle === 'OBSERVED' ||
+      op.spotTxLifecycle === 'UNKNOWN' ||
+      op.perpTxLifecycle === 'SUBMITTED' ||
+      op.perpTxLifecycle === 'OBSERVED' ||
+      op.perpTxLifecycle === 'UNKNOWN';
+
+    if (outcome === 'SUCCEEDED') {
+      const hasConfirm = txLifecycle === 'CONFIRMED' || txLifecycle === 'FINALIZED';
+      const sig =
+        evidence?.txSignature ?? op.txSignature ?? op.spotTxSignature ?? op.perpTxSignature;
+      if (!hasConfirm || (evidence?.txSignature !== undefined && !evidence.txSignature) || !sig) {
+        throw new DomainConflictError(
+          'UNCONFIRMED_SUCCEEDED_REJECTED',
+          'Cannot mark operation SUCCEEDED without CONFIRMED/FINALIZED finality and signature',
+        );
+      }
+
+      if (op.operationType === 'ENTER_PAIR' || op.operationType === 'EXIT_PAIR') {
+        // Paired operations NEVER bypass per-leg confirmation + signature verification
+        if (!spotConfirmed || !perpConfirmed || !op.spotTxSignature || !op.perpTxSignature) {
+          throw new DomainConflictError(
+            'PAIR_LEG_NOT_CONFIRMED',
+            'Paired operation requires both spot and perp legs to have confirmed signatures',
+          );
+        }
+      }
+
+      if (evidence?.postconditionsVerified !== true) {
+        throw new DomainConflictError(
+          'POSTCONDITIONS_NOT_RECONCILED',
+          'Cannot mark operation SUCCEEDED without explicit postconditionsVerified=true reconciliation',
+        );
+      }
+
+      if (op.operationType === 'ENTER_PAIR' || op.operationType === 'EXIT_PAIR') {
+        const receiptsOk =
+          evidence.receiptVerified === true ||
+          ((this.receiptsByOpId.get(operationId)?.some((r) => r.leg === 'spot') ?? op.spotReceiptVerified) &&
+            (this.receiptsByOpId.get(operationId)?.some((r) => r.leg === 'perp') ?? op.perpReceiptVerified));
+        if (!receiptsOk) {
+          throw new DomainConflictError(
+            'RECEIPT_VERIFICATION_REQUIRED',
+            'Paired operation requires independently verified receipts before SUCCEEDED',
+          );
+        }
+      } else {
+        if (evidence.receiptVerified !== true) {
+          throw new DomainConflictError(
+            'RECEIPT_VERIFICATION_REQUIRED',
+            'Withdrawal operation requires verified receipt before SUCCEEDED',
+          );
+        }
+      }
+
+      if (evidence?.txSignature) {
+        op.txSignature = evidence.txSignature;
+      }
+      op.hasUnresolvedEffects = false;
+      op.lifecycle = 'SUCCEEDED';
+      op.txLifecycle = txLifecycle;
+      op.updatedAtMs = Date.now();
+      const currentReserved = this.getReservedQuote(op.accountId);
+      const nextReserved =
+        currentReserved > op.reservedQuoteAtomic
+          ? currentReserved - op.reservedQuoteAtomic
+          : 0n;
+      this.reservedByAccount.set(op.accountId, nextReserved);
+      this.persistOperation(op, nextReserved);
+      return op;
+    }
+
+    if (outcome === 'CANCELED') {
+      if (
+        (spotConfirmed || perpConfirmed || legInFlightOrUnknown) &&
+        evidence?.unresolvedCapitalResolved !== true
+      ) {
+        throw new DomainConflictError(
+          'CANNOT_CANCEL_WITH_SETTLED_OR_INFLIGHT_TX',
+          'Cannot mark operation CANCELED when an earlier transaction settled or may still have effects',
+        );
+      }
+      op.hasUnresolvedEffects = false;
+      op.lifecycle = 'CANCELED';
+      op.txLifecycle = txLifecycle;
+      op.updatedAtMs = Date.now();
+      const currentReserved = this.getReservedQuote(op.accountId);
+      const nextReserved =
+        currentReserved > op.reservedQuoteAtomic
+          ? currentReserved - op.reservedQuoteAtomic
+          : 0n;
+      this.reservedByAccount.set(op.accountId, nextReserved);
+      this.persistOperation(op, nextReserved);
+      return op;
+    }
+
+    // outcome === 'FAILED'
+    if (legInFlightOrUnknown) {
+      throw new DomainConflictError(
+        'INFLIGHT_TX_MUST_RECONCILE',
+        'Cannot mark operation FAILED while a leg transaction is still SUBMITTED, OBSERVED, or UNKNOWN',
+      );
+    }
+
+    const earlierTxHasEffects = spotConfirmed || perpConfirmed;
+    if (earlierTxHasEffects && evidence?.unresolvedCapitalResolved !== true) {
+      // Partial execution occurred (e.g. spot bought, perp failed/rejected).
+      // Record FAILED status but DO NOT release reserved capital until recovered!
+      op.lifecycle = 'FAILED';
+      op.txLifecycle = txLifecycle;
+      op.hasUnresolvedEffects = true;
+      op.updatedAtMs = Date.now();
+      this.persistOperation(op);
+      return op;
+    }
+
+    op.hasUnresolvedEffects = false;
+    op.lifecycle = 'FAILED';
+    op.txLifecycle = txLifecycle;
+    op.updatedAtMs = Date.now();
+    const currentReserved = this.getReservedQuote(op.accountId);
+    const nextReserved =
+      currentReserved > op.reservedQuoteAtomic
+        ? currentReserved - op.reservedQuoteAtomic
+        : 0n;
+    this.reservedByAccount.set(op.accountId, nextReserved);
+    this.persistOperation(op, nextReserved);
     return op;
   }
 
   requestWithdrawal(params: {
     withdrawalId: string;
     operationId: string;
+    strategyId?: string;
     accountId: string;
     destination: string;
+    assetMint?: string;
     mode: 'EXACT_NET' | 'ALL';
     requestedQuoteAtomic: bigint;
     availableFreeQuoteAtomic: bigint;
+    cooldownUnlockSlot?: bigint;
   }): WithdrawalRecord {
-    if (params.requestedQuoteAtomic > params.availableFreeQuoteAtomic) {
-      const blocked: WithdrawalRecord = {
-        withdrawalId: params.withdrawalId,
-        operationId: params.operationId,
-        accountId: params.accountId,
-        destination: params.destination,
-        mode: params.mode,
-        requestedQuoteAtomic: params.requestedQuoteAtomic,
-        deliveredQuoteAtomic: 0n,
-        stage: 'BLOCKED',
-        blockedReason: 'INSUFFICIENT_UNRESERVED_CAPITAL',
-      };
-      this.withdrawalsById.set(params.withdrawalId, blocked);
-      return blocked;
-    }
+    const record: WithdrawalRecord =
+      params.requestedQuoteAtomic > params.availableFreeQuoteAtomic
+        ? {
+            withdrawalId: params.withdrawalId,
+            operationId: params.operationId,
+            strategyId: params.strategyId,
+            accountId: params.accountId,
+            destination: params.destination,
+            assetMint: params.assetMint,
+            mode: params.mode,
+            requestedQuoteAtomic: params.requestedQuoteAtomic,
+            deliveredQuoteAtomic: 0n,
+            stage: 'BLOCKED',
+            cooldownUnlockSlot: params.cooldownUnlockSlot,
+            blockedReason: 'INSUFFICIENT_UNRESERVED_CAPITAL',
+          }
+        : {
+            withdrawalId: params.withdrawalId,
+            operationId: params.operationId,
+            strategyId: params.strategyId,
+            accountId: params.accountId,
+            destination: params.destination,
+            assetMint: params.assetMint,
+            mode: params.mode,
+            requestedQuoteAtomic: params.requestedQuoteAtomic,
+            deliveredQuoteAtomic: 0n,
+            stage: 'RESERVED',
+            cooldownUnlockSlot: params.cooldownUnlockSlot,
+          };
 
-    const record: WithdrawalRecord = {
-      withdrawalId: params.withdrawalId,
-      operationId: params.operationId,
-      accountId: params.accountId,
-      destination: params.destination,
-      mode: params.mode,
-      requestedQuoteAtomic: params.requestedQuoteAtomic,
-      deliveredQuoteAtomic: 0n,
-      stage: 'RESERVED',
-    };
     this.withdrawalsById.set(params.withdrawalId, record);
+    this.options?.store?.saveWithdrawal(record);
     return record;
   }
 
   advanceWithdrawal(
     withdrawalId: string,
     stage: WithdrawalRecord['stage'],
-    update?: { deliveredQuoteAtomic?: bigint; payoutTxSignature?: string; blockedReason?: string },
+    update?: {
+      deliveredQuoteAtomic?: bigint;
+      payoutTxSignature?: string;
+      blockedReason?: string;
+      cooldownUnlockSlot?: bigint;
+      settlementBreakdown?: WithdrawalRecord['settlementBreakdown'];
+    },
   ): WithdrawalRecord {
     const w = this.withdrawalsById.get(withdrawalId);
     if (!w) throw new Error(`Unknown withdrawal ${withdrawalId}`);
@@ -421,6 +734,13 @@ export class OperationCoordinator {
     if (update?.blockedReason !== undefined) {
       w.blockedReason = update.blockedReason;
     }
+    if (update?.cooldownUnlockSlot !== undefined) {
+      w.cooldownUnlockSlot = update.cooldownUnlockSlot;
+    }
+    if (update?.settlementBreakdown !== undefined) {
+      w.settlementBreakdown = update.settlementBreakdown;
+    }
+    this.options?.store?.saveWithdrawal(w);
     return w;
   }
 }

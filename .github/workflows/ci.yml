@@ -28,3 +28,6 @@ jobs:
 
       - name: Run deterministic domain tests
         run: npm test
+
+      - name: Build Next.js Trade application
+        run: npm run build

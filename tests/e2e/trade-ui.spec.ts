@@ -1,0 +1,246 @@
+import { test, expect, type Page } from '@playwright/test';
+
+/**
+ * Inject an instrumented in-browser WebCrypto Ed25519 Wallet Standard provider for testing C09
+ * ONLY inside Playwright automation (not shipped inside the application bundle).
+ * Signs real unsigned `@solana/kit` wire transactions with browser `crypto.subtle` Ed25519
+ * and supports simulating genuine user signature rejection via `window.__vidaRejectNextSign = true`.
+ */
+async function installInstrumentedEd25519Wallet(page: Page) {
+  await page.addInitScript(async () => {
+    const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+    function encodeBase58(bytes: Uint8Array): string {
+      const digits = [0];
+      for (let i = 0; i < bytes.length; i++) {
+        let carry = bytes[i];
+        for (let j = 0; j < digits.length; j++) {
+          carry += digits[j] << 8;
+          digits[j] = carry % 58;
+          carry = (carry / 58) | 0;
+        }
+        while (carry > 0) {
+          digits.push(carry % 58);
+          carry = (carry / 58) | 0;
+        }
+      }
+      let out = '';
+      for (let k = 0; bytes[k] === 0 && k < bytes.length - 1; k++) out += '1';
+      for (let q = digits.length - 1; q >= 0; q--) out += BASE58_ALPHABET[digits[q]];
+      return out;
+    }
+
+    let kp: CryptoKeyPair;
+    const savedJwk = window.sessionStorage.getItem('__vida_e2e_ed25519_jwk');
+    if (savedJwk) {
+      const parsed = JSON.parse(savedJwk) as { priv: JsonWebKey; pub: JsonWebKey };
+      const privateKey = await window.crypto.subtle.importKey('jwk', parsed.priv, 'Ed25519', true, ['sign']);
+      const publicKey = await window.crypto.subtle.importKey('jwk', parsed.pub, 'Ed25519', true, ['verify']);
+      kp = { privateKey, publicKey };
+    } else {
+      kp = (await window.crypto.subtle.generateKey(
+        'Ed25519',
+        true,
+        ['sign', 'verify'],
+      )) as CryptoKeyPair;
+      const priv = await window.crypto.subtle.exportKey('jwk', kp.privateKey);
+      const pub = await window.crypto.subtle.exportKey('jwk', kp.publicKey);
+      window.sessionStorage.setItem('__vida_e2e_ed25519_jwk', JSON.stringify({ priv, pub }));
+    }
+    const rawPub = new Uint8Array(await window.crypto.subtle.exportKey('raw', kp.publicKey));
+    const pubBase58 = encodeBase58(rawPub);
+
+    (window as unknown as Record<string, unknown>).__vidaRejectNextSign = false;
+    (window as unknown as Record<string, unknown>).__vidaWalletAddress = pubBase58;
+
+    const account = {
+      address: pubBase58,
+      publicKey: rawPub,
+      chains: ['solana:localnet', 'solana:devnet'],
+      features: ['solana:signTransaction'],
+    };
+
+    const wallet = {
+      version: '1.0.0',
+      name: 'VIDA Ed25519 Test Wallet',
+      icon: 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"/>',
+      chains: ['solana:localnet', 'solana:devnet'],
+      accounts: [account],
+      features: {
+        'standard:connect': {
+          version: '1.0.0',
+          connect: async () => ({ accounts: [account] }),
+        },
+        'standard:disconnect': {
+          version: '1.0.0',
+          disconnect: async () => {},
+        },
+        'solana:signTransaction': {
+          version: '1.0.0',
+          supportedTransactionVersions: ['legacy', 0],
+          signTransaction: async (...inputs: Array<{ transaction: Uint8Array }>) => {
+            if ((window as unknown as Record<string, unknown>).__vidaRejectNextSign) {
+              (window as unknown as Record<string, unknown>).__vidaRejectNextSign = false;
+              throw new Error('User declined signature in browser wallet prompt');
+            }
+            const results = [];
+            for (const inp of inputs) {
+              const wire = new Uint8Array(inp.transaction);
+              const sigCount = wire[0];
+              const msgStart = 1 + 64 * sigCount;
+              const messageBytes = wire.slice(msgStart);
+              const sig = new Uint8Array(
+                await window.crypto.subtle.sign('Ed25519', kp.privateKey, messageBytes),
+              );
+              const signed = new Uint8Array(wire.length);
+              signed.set(wire);
+              signed.set(sig, 1);
+              results.push({ signedTransaction: signed });
+            }
+            return results;
+          },
+        },
+      },
+    };
+
+    const register = (api: { register: (w: unknown) => void }) => {
+      try {
+        api.register(wallet);
+      } catch {
+        // already registered
+      }
+    };
+    window.addEventListener('wallet-standard:app-ready', (e: Event) => {
+      const ce = e as CustomEvent<{ register: (w: unknown) => void }>;
+      register(ce.detail);
+    });
+    window.dispatchEvent(
+      new CustomEvent('wallet-standard:register-wallet', {
+        detail: register,
+      }),
+    );
+  });
+}
+
+test('E2E — Complete Trade lifecycle, blocked/abstain states, wallet rejection + reload recovery, 150-slot withdrawal & mobile responsive check', async ({
+  page,
+}) => {
+  await installInstrumentedEd25519Wallet(page);
+  await page.goto('/');
+
+  // Environment disclosure & honest zero-fake status visible
+  await expect(page.getByTestId('environment-banner')).toContainText('LOCAL TEST ENVIRONMENT');
+  await expect(page.getByTestId('environment-banner')).toContainText('DEPLOYED P0/P2: BLOCKED');
+
+  // 1. Connect genuine WebCrypto Wallet Standard provider & fund via local test faucet
+  await page.getByTestId('connect-wallet-VIDA Ed25519 Test Wallet').click();
+  await expect(page.getByTestId('connected-wallet-badge')).toBeVisible();
+  await page.getByTestId('btn-local-faucet').click();
+  await expect(page.getByTestId('info-banner')).toContainText('Seeded local test balances');
+  await expect(page.getByTestId('bal-jup-usdc')).toContainText('25.00');
+  await expect(page.getByTestId('bal-fake-usdc')).toContainText('50.00');
+
+  // 2. Markets & Strategy config — verify live Phoenix prices & honest funding status
+  await page.getByTestId('nav-markets').click();
+  await expect(page.getByTestId('funding-status')).toContainText('UNAVAILABLE_LOCAL_FIXTURE');
+
+  // Adverse check A: Insufficient free capital -> BLOCKED & Authorize button disabled
+  await page.getByTestId('input-spot-usdc').fill('100.00');
+  await page.getByTestId('btn-fetch-preview').click();
+  await expect(page.getByTestId('preview-decision-badge')).toContainText('BLOCKED');
+  await expect(page.getByTestId('preview-reason-codes')).toContainText('INSUFFICIENT_FREE_CAPITAL');
+  await expect(page.getByTestId('btn-authorize-entry')).toBeDisabled();
+
+  // Adverse check B: Funding below policy threshold -> ABSTAIN & Authorize disabled
+  await page.getByTestId('nav-markets').click();
+  await page.getByTestId('input-spot-usdc').fill('4.00');
+  await page.getByTestId('input-scenario-funding').fill('1');
+  await page.getByTestId('btn-fetch-preview').click();
+  await expect(page.getByTestId('preview-decision-badge')).toContainText('ABSTAIN');
+  await expect(page.getByTestId('preview-reason-codes')).toContainText('FUNDING_BELOW_MIN_THRESHOLD');
+  await expect(page.getByTestId('btn-authorize-entry')).toBeDisabled();
+
+  // 3. Interrupted execution test: Spot succeeds, browser wallet REJECTS Perp -> persists across reload -> recover unwind
+  await page.getByTestId('nav-markets').click();
+  await page.getByTestId('input-spot-usdc').fill('3.50');
+  await page.getByTestId('input-perp-deposit').fill('10.00');
+  await page.getByTestId('input-scenario-funding').fill('15');
+  await page.getByTestId('btn-fetch-preview').click();
+  await expect(page.getByTestId('preview-decision-badge')).toContainText('ALLOW');
+  await page.getByTestId('btn-authorize-entry').click();
+
+  // Deposit collateral + buy spot SOL
+  await page.getByTestId('btn-sign-deposit').click();
+  await expect(page.getByTestId('info-banner')).toContainText('DEPOSIT confirmed');
+  await page.getByTestId('btn-sign-spot-entry').click();
+  await expect(page.getByTestId('entry-spot-status')).toContainText('CONFIRMED');
+
+  // Force next browser wallet prompt to reject on PERP leg
+  await page.evaluate(() => {
+    (window as unknown as Record<string, unknown>).__vidaRejectNextSign = true;
+  });
+  await page.getByTestId('btn-sign-perp-entry').click();
+  await expect(page.getByTestId('error-banner')).toContainText('Wallet signature rejected on perp');
+  await expect(page.getByTestId('entry-op-label')).toContainText('OUTCOME_UNKNOWN_RECONCILING');
+  await expect(page.getByTestId('partial-recovery-box')).toBeVisible();
+
+  // Reload browser & reconnect wallet to prove SQLite state survival & recovery from Activity tab
+  await page.reload();
+  await page.getByTestId('connect-wallet-VIDA Ed25519 Test Wallet').click();
+  await page.getByTestId('nav-activity').click();
+  await expect(page.getByTestId('op-row-op_1')).toContainText('OUTCOME_UNKNOWN_RECONCILING');
+  await page.getByTestId('btn-activity-recover-op_1').click();
+  await expect(page.getByTestId('info-banner')).toContainText('RECOVERY_SPOT confirmed');
+  await expect(page.getByTestId('op-row-op_1')).toContainText('FAILED');
+
+  // 4. Happy-path full entry -> position -> ReduceOnly close -> cooldown check -> complete collateral withdrawal
+  await page.getByTestId('nav-markets').click();
+  await page.getByTestId('input-spot-usdc').fill('5.00');
+  await page.getByTestId('input-perp-deposit').fill('12.00');
+  await page.getByTestId('input-scenario-funding').fill('15');
+  await page.getByTestId('btn-fetch-preview').click();
+  await expect(page.getByTestId('preview-decision-badge')).toContainText('ALLOW');
+  await page.getByTestId('btn-authorize-entry').click();
+
+  await page.getByTestId('btn-sign-deposit').click();
+  await expect(page.getByTestId('info-banner')).toContainText('DEPOSIT confirmed');
+  await page.getByTestId('btn-sign-spot-entry').click();
+  await expect(page.getByTestId('entry-spot-status')).toContainText('CONFIRMED');
+  await page.getByTestId('btn-sign-perp-entry').click();
+  await expect(page.getByTestId('entry-op-label')).toContainText('SUCCEEDED');
+
+  // Reconciled position details
+  await page.getByTestId('nav-position').click();
+  await expect(page.getByTestId('strategy-lifecycle-badge')).toContainText('OPEN');
+  await expect(page.getByTestId('pos-funding-incomplete')).toContainText('INCOMPLETE (LOCAL FIXTURE)');
+
+  // Mobile responsive check while viewing position & close screens
+  await page.setViewportSize({ width: 390, height: 844 });
+  const hasHorizontalOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth + 4,
+  );
+  expect(hasHorizontalOverflow).toBe(false);
+
+  // Close & Complete Withdrawal
+  await page.getByTestId('nav-withdraw').click();
+  await page.getByTestId('btn-authorize-exit').click();
+  await page.getByTestId('btn-sign-perp-exit').click();
+  await expect(page.getByTestId('info-banner')).toContainText('PERP confirmed');
+  await page.getByTestId('btn-sign-spot-exit').click();
+  await expect(page.getByTestId('withdrawal-stage-badge')).toContainText('WAITING_VENUE');
+
+  // Verify early withdraw rejects under 150-slot Phoenix cooldown
+  await page.getByTestId('btn-authorize-withdraw').click();
+  await page.getByTestId('btn-sign-withdraw').click();
+  await expect(page.getByTestId('error-banner')).toBeVisible();
+  await expect(page.getByTestId('withdrawal-stage-badge')).toContainText('WAITING_VENUE');
+
+  // Advance Surfpool slots past 150 and complete owner payout
+  await page.getByTestId('btn-time-travel').click();
+  await expect(page.getByTestId('info-banner')).toContainText('Advanced local Surfpool slot');
+  await page.getByTestId('btn-sign-withdraw').click();
+  await expect(page.getByTestId('withdrawal-stage-badge')).toContainText('PAID');
+  await expect(page.getByTestId('settlement-receipt')).toContainText(
+    'FINAL VERIFIED STRATEGY SETTLEMENT RECEIPT',
+  );
+  await expect(page.getByTestId('settlement-receipt')).toContainText('INCOMPLETE_LOCAL_FIXTURE');
+});

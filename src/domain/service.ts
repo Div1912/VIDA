@@ -1,3 +1,5 @@
+import type { VidaSqliteStore } from '../persistence/sqlite-store.js';
+import { verifySignedTransactionAgainstPrepared } from '../adapters/solana-tx-verify.js';
 import {
   DomainConflictError,
   evaluateStrategyDecision,
@@ -5,7 +7,9 @@ import {
 } from './coordinator.js';
 import type {
   DecisionInput,
+  ExecutionEnvironment,
   OperationRecord,
+  PersistedLegReceipt,
   StrategyDecision,
   StrategyPolicy,
   WithdrawalRecord,
@@ -43,26 +47,32 @@ export type UiExecutionLabel =
   | 'CANCELED';
 
 export interface AuthoritativeAccountState {
-  readonly ownerId?: string;
+  readonly ownerId: string;
   readonly accountRevision: number;
   readonly availableFreeQuoteAtomic: bigint;
+  readonly withdrawableCollateralAtomic?: bigint;
   readonly authorityState: DecisionInput['authorityState'];
-  readonly policy?: StrategyPolicy;
+  readonly policy: StrategyPolicy;
+  readonly environment: ExecutionEnvironment;
 }
 
 export interface ServiceActionRequest {
   readonly clientKey: string;
+  readonly authenticatedActorId?: string;
   readonly ownerId: string;
   readonly routeId?: string;
   readonly canonicalPayloadHash: string;
   readonly operationType: 'ENTER_PAIR' | 'EXIT_PAIR' | 'WITHDRAW';
-  readonly routeCapabilityStatus: CapabilityStatus;
+  readonly routeCapabilityStatus?: CapabilityStatus;
   readonly decisionInput: DecisionInput;
 }
 
 export interface OperationProjection {
-  readonly httpStatus: 200 | 202 | 403 | 409 | 422;
-  readonly businessStatus: StrategyDecision['status'] | 'CAPABILITY_UNPROVEN' | 'AUTHORITATIVE_STATE_MISSING';
+  readonly httpStatus: 200 | 202 | 401 | 403 | 409 | 422;
+  readonly businessStatus:
+    | StrategyDecision['status']
+    | 'CAPABILITY_UNPROVEN'
+    | 'AUTHORITATIVE_STATE_MISSING';
   readonly submitted: boolean;
   readonly uiLabel: UiExecutionLabel;
   readonly decision: StrategyDecision;
@@ -78,7 +88,10 @@ const NON_SIMULATED_EXECUTABLE_CAPABILITIES: ReadonlySet<CapabilityStatus> = new
 ]);
 
 export function projectUiLabel(op: OperationRecord): UiExecutionLabel {
-  if (op.txLifecycle === 'UNKNOWN' || op.lifecycle === 'RECONCILING') {
+  if (op.txLifecycle === 'UNKNOWN' || op.lifecycle === 'RECONCILING' || op.hasUnresolvedEffects) {
+    if (op.lifecycle === 'FAILED' && op.hasUnresolvedEffects) {
+      return 'FAILED';
+    }
     return op.txLifecycle === 'CONFIRMED' || op.txLifecycle === 'FINALIZED'
       ? 'CONFIRMED_RECONCILING'
       : 'OUTCOME_UNKNOWN_RECONCILING';
@@ -92,7 +105,10 @@ export function projectUiLabel(op: OperationRecord): UiExecutionLabel {
   if (op.txLifecycle === 'CONFIRMED' || op.txLifecycle === 'FINALIZED') {
     return 'CONFIRMED_RECONCILING';
   }
-  if (op.txLifecycle === 'NOT_SUBMITTED' && (op.txSignature || op.spotTxSignature || op.perpTxSignature)) {
+  if (
+    op.txLifecycle === 'NOT_SUBMITTED' &&
+    (op.txSignature || op.spotTxSignature || op.perpTxSignature)
+  ) {
     return 'SIGNED_NOT_SUBMITTED';
   }
   if (op.lifecycle === 'READY') {
@@ -118,38 +134,55 @@ export function projectWithdrawalStatus(w: WithdrawalRecord): {
 }
 
 /**
- * Normal application entry point for planning/decision -> operation authorization.
- * Fails closed when authoritative account state, ownership, policy, or capability is missing.
+ * Authoritative application service.
+ * Never falls back to caller-supplied capability or policy claims, persists intents before submission,
+ * revalidates permissions/revision/expiry before signing & broadcast, and verifies signed txs.
  */
 export class StrategyApplicationService {
   private readonly executionContext: ExecutionContext;
+  private readonly store?: VidaSqliteStore;
   private readonly authoritativeAccounts = new Map<string, AuthoritativeAccountState>();
   private readonly trustedCapabilities = new Map<string, CapabilityStatus>();
 
   constructor(
-    private readonly coordinator = new OperationCoordinator(),
-    options?: { executionContext?: ExecutionContext },
+    readonly coordinator = new OperationCoordinator(),
+    options?: { executionContext?: ExecutionContext; store?: VidaSqliteStore },
   ) {
     this.executionContext = options?.executionContext ?? 'LIVE_OR_TESTNET';
+    this.store = options?.store;
+    if (this.store) {
+      for (const [acctId, state] of this.store.loadAllAccountStates()) {
+        this.authoritativeAccounts.set(acctId, state);
+      }
+      for (const [routeId, status] of this.store.loadTrustedCapabilities()) {
+        this.trustedCapabilities.set(routeId, status);
+      }
+    }
   }
 
-  /**
-   * Bind authoritative account state so caller-supplied balance, ownership,
-   * policy, and authority claims cannot override trusted application state.
-   */
   setAuthoritativeAccountState(accountId: string, state: AuthoritativeAccountState): void {
     this.authoritativeAccounts.set(accountId, state);
+    this.store?.saveAccountState(accountId, state);
   }
 
-  /**
-   * Register trusted route capability status from server/adapter qualification.
-   */
+  getAuthoritativeAccountState(accountId: string): AuthoritativeAccountState | undefined {
+    return this.authoritativeAccounts.get(accountId);
+  }
+
   setTrustedRouteCapability(routeId: string, status: CapabilityStatus): void {
     this.trustedCapabilities.set(routeId, status);
+    this.store?.saveTrustedCapability(routeId, status);
   }
 
   getReservedQuote(accountId: string): bigint {
     return this.coordinator.getReservedQuote(accountId);
+  }
+
+  private isCapabilityExecutable(status: CapabilityStatus): boolean {
+    return (
+      NON_SIMULATED_EXECUTABLE_CAPABILITIES.has(status) ||
+      (this.executionContext === 'ISOLATED_SIMULATION' && status === 'SIMULATED')
+    );
   }
 
   submitAction(req: ServiceActionRequest): OperationProjection {
@@ -173,9 +206,11 @@ export class StrategyApplicationService {
       };
     }
 
-    if (authSnapshot.ownerId !== undefined && authSnapshot.ownerId !== req.ownerId) {
+    const authenticatedActor = req.authenticatedActorId ?? req.ownerId;
+    if (!req.ownerId || !authSnapshot.ownerId || authSnapshot.ownerId !== authenticatedActor || req.ownerId !== authSnapshot.ownerId) {
       const ownerBlocked = evaluateStrategyDecision({
         ...req.decisionInput,
+        policy: authSnapshot.policy,
         operationType: req.operationType,
         authorityState: 'INSUFFICIENT',
       });
@@ -192,35 +227,77 @@ export class StrategyApplicationService {
       };
     }
 
+    if (!authSnapshot.policy) {
+      const policyBlocked = evaluateStrategyDecision({
+        ...req.decisionInput,
+        operationType: req.operationType,
+        authorityState: 'UNPROVEN',
+      });
+      return {
+        httpStatus: 422,
+        businessStatus: 'AUTHORITATIVE_STATE_MISSING',
+        submitted: false,
+        uiLabel: 'BLOCKED',
+        decision: policyBlocked,
+        operation: null,
+        allowedNextActions: ['CONFIGURE_AUTHORITATIVE_POLICY'],
+        retryClassification: 'NEVER',
+        reasonCodes: ['MISSING_AUTHORITATIVE_POLICY'],
+      };
+    }
+
+    if (
+      req.decisionInput.environment !== undefined &&
+      req.decisionInput.environment !== authSnapshot.environment
+    ) {
+      const envBlocked = evaluateStrategyDecision({
+        ...req.decisionInput,
+        policy: authSnapshot.policy,
+        operationType: req.operationType,
+        authorityState: 'INSUFFICIENT',
+      });
+      return {
+        httpStatus: 422,
+        businessStatus: 'BLOCKED',
+        submitted: false,
+        uiLabel: 'BLOCKED',
+        decision: envBlocked,
+        operation: null,
+        allowedNextActions: ['SELECT_MATCHING_ENVIRONMENT'],
+        retryClassification: 'NEVER',
+        reasonCodes: ['ENVIRONMENT_MISMATCH'],
+      };
+    }
+
     const reserved = this.coordinator.getReservedQuote(req.decisionInput.accountId);
     const baseFree = authSnapshot.availableFreeQuoteAtomic;
     const unreservedFree = baseFree > reserved ? baseFree - reserved : 0n;
+    const availableForOp =
+      req.operationType === 'WITHDRAW' && authSnapshot.withdrawableCollateralAtomic !== undefined
+        ? authSnapshot.withdrawableCollateralAtomic
+        : unreservedFree;
 
+    // Bind exclusively to authoritative snapshot fields; never use caller policy fallback.
     const effectiveDecisionInput: DecisionInput = {
       ...req.decisionInput,
       operationType: req.operationType,
+      environment: authSnapshot.environment,
+      routeId: req.routeId ?? '',
       accountRevision: authSnapshot.accountRevision,
       authorityState: authSnapshot.authorityState,
-      policy: authSnapshot.policy ?? req.decisionInput.policy,
-      availableFreeQuoteAtomic: unreservedFree,
+      policy: authSnapshot.policy,
+      availableFreeQuoteAtomic: availableForOp,
     };
 
     const decision = evaluateStrategyDecision(effectiveDecisionInput);
 
-    // Resolve capability from trusted server registry when routeId is registered
-    const effectiveCapability =
+    // Zero fallback to caller req.routeCapabilityStatus: resolve strictly from server registry.
+    const effectiveCapability: CapabilityStatus =
       req.routeId !== undefined && this.trustedCapabilities.has(req.routeId)
         ? this.trustedCapabilities.get(req.routeId)!
-        : req.routeId !== undefined && this.trustedCapabilities.size > 0
-          ? 'UNVERIFIED'
-          : req.routeCapabilityStatus;
+        : 'UNVERIFIED';
 
-    const isCapabilityAllowed =
-      NON_SIMULATED_EXECUTABLE_CAPABILITIES.has(effectiveCapability) ||
-      (this.executionContext === 'ISOLATED_SIMULATION' &&
-        effectiveCapability === 'SIMULATED');
-
-    if (!isCapabilityAllowed) {
+    if (!this.isCapabilityExecutable(effectiveCapability)) {
       if (effectiveCapability === 'SIMULATED' && decision.status !== 'ALLOW') {
         return {
           httpStatus: 200,
@@ -270,15 +347,23 @@ export class StrategyApplicationService {
     try {
       const op = this.coordinator.authorizeAndCreateOperation(decision, {
         clientKey: req.clientKey,
-        ownerId: req.ownerId,
+        ownerId: authSnapshot.ownerId,
         accountId: effectiveDecisionInput.accountId,
         operationType: req.operationType,
+        routeId: req.routeId!,
+        environment: authSnapshot.environment,
         canonicalPayloadHash: req.canonicalPayloadHash,
         reservedQuoteAtomic:
-          req.operationType === 'EXIT_PAIR'
-            ? 0n
-            : effectiveDecisionInput.requestedNotionalQuoteAtomic,
-        authoritativeAvailableQuoteAtomic: baseFree,
+          req.operationType === 'ENTER_PAIR'
+            ? effectiveDecisionInput.requestedNotionalQuoteAtomic
+            : 0n,
+        authoritativeAvailableQuoteAtomic:
+          req.operationType === 'WITHDRAW'
+            ? availableForOp
+            : baseFree,
+        quoteId: req.decisionInput.quoteId,
+        quoteExpiresAtMs: req.decisionInput.quoteExpiresAtMs,
+        maxSlippageBps: effectiveDecisionInput.requestedSlippageBps,
       });
 
       const uiLabel = projectUiLabel(op);
@@ -309,9 +394,8 @@ export class StrategyApplicationService {
       if (
         err instanceof DomainConflictError &&
         (err.code === 'IDEMPOTENCY_PAYLOAD_MISMATCH' ||
-          err instanceof DomainConflictError &&
-          (err.code === 'UNRESOLVED_UNKNOWN_EXPOSURE' ||
-            err.code === 'INSUFFICIENT_UNRESERVED_CAPITAL'))
+          err.code === 'UNRESOLVED_UNKNOWN_EXPOSURE' ||
+          err.code === 'INSUFFICIENT_UNRESERVED_CAPITAL')
       ) {
         return {
           httpStatus: 409,
@@ -331,6 +415,141 @@ export class StrategyApplicationService {
       }
       throw err;
     }
+  }
+
+  /**
+   * Revalidate permissions, account revision, environment, capability, and quote expiry
+   * immediately before preparing/signing/broadcasting a transaction.
+   */
+  revalidateBeforeExecution(
+    operationId: string,
+    params: {
+      authenticatedActorId: string;
+      nowMs: number;
+      quoteExpiresAtMs?: number;
+      skipQuoteExpiryCheck?: boolean;
+    },
+  ): OperationRecord {
+    const op = this.coordinator.getOperation(operationId);
+    if (!op) {
+      throw new DomainConflictError('UNKNOWN_OPERATION', `Unknown operation ${operationId}`);
+    }
+    if (op.lifecycle === 'CANCELED' || op.lifecycle === 'SUCCEEDED') {
+      throw new DomainConflictError(
+        'OPERATION_TERMINAL',
+        `Operation ${operationId} is already ${op.lifecycle}`,
+      );
+    }
+
+    const authSnapshot = this.authoritativeAccounts.get(op.accountId);
+    if (!authSnapshot) {
+      throw new DomainConflictError(
+        'MISSING_AUTHORITATIVE_STATE',
+        `Authoritative state missing for account ${op.accountId}`,
+      );
+    }
+    if (authSnapshot.ownerId !== params.authenticatedActorId || authSnapshot.ownerId !== op.ownerId) {
+      throw new DomainConflictError(
+        'OWNER_MISMATCH',
+        `Actor ${params.authenticatedActorId} is not authorized owner ${authSnapshot.ownerId}`,
+      );
+    }
+    if (authSnapshot.authorityState !== 'VALID') {
+      throw new DomainConflictError(
+        `AUTHORITY_${authSnapshot.authorityState}`,
+        `Authority state is ${authSnapshot.authorityState}`,
+      );
+    }
+    if (authSnapshot.accountRevision !== op.accountRevision) {
+      throw new DomainConflictError(
+        'STALE_ACCOUNT_REVISION',
+        `Account revision changed from ${op.accountRevision} to ${authSnapshot.accountRevision}`,
+      );
+    }
+    if (authSnapshot.environment !== op.environment) {
+      throw new DomainConflictError(
+        'ENVIRONMENT_MISMATCH',
+        `Environment changed from ${op.environment} to ${authSnapshot.environment}`,
+      );
+    }
+    const capability = this.trustedCapabilities.get(op.routeId) ?? 'UNVERIFIED';
+    if (!this.isCapabilityExecutable(capability)) {
+      throw new DomainConflictError(
+        `CAPABILITY_${capability}`,
+        `Route ${op.routeId} capability is no longer executable (${capability})`,
+      );
+    }
+
+    const effectiveExpiry = params.quoteExpiresAtMs ?? op.quoteExpiresAtMs;
+    if (!params.skipQuoteExpiryCheck && effectiveExpiry !== undefined && params.nowMs >= effectiveExpiry) {
+      throw new DomainConflictError(
+        'QUOTE_EXPIRED',
+        `Quote expired at ${effectiveExpiry} before execution at ${params.nowMs}`,
+      );
+    }
+
+    return op;
+  }
+
+  recordPreparedLegMessage(
+    operationId: string,
+    leg: 'spot' | 'perp' | 'withdraw' | 'deposit' | 'recovery_spot',
+    messageBytesB64: string,
+  ): OperationRecord {
+    return this.coordinator.recordPreparedMessage(operationId, leg, messageBytesB64);
+  }
+
+  /**
+   * Revalidate permissions/expiry, verify Ed25519 signature + prepared message bytes + canonical sig,
+   * and persist the leg signature before network broadcast.
+   */
+  async verifyAndRecordSignedLeg(
+    operationId: string,
+    leg: 'spot' | 'perp' | 'withdraw' | 'deposit' | 'recovery_spot',
+    params: {
+      authenticatedActorId: string;
+      nowMs: number;
+      signedWireBytes: Uint8Array;
+      submittedSignature?: string;
+      skipQuoteExpiryCheck?: boolean;
+    },
+  ): Promise<{ operation: OperationRecord; signature: string; wireBase64: string }> {
+    const op = this.revalidateBeforeExecution(operationId, {
+      authenticatedActorId: params.authenticatedActorId,
+      nowMs: params.nowMs,
+      skipQuoteExpiryCheck: params.skipQuoteExpiryCheck,
+    });
+    const expectedMsgB64 =
+      leg === 'spot'
+        ? op.preparedSpotMessageB64
+        : leg === 'perp'
+          ? op.preparedPerpMessageB64
+          : leg === 'withdraw'
+            ? op.preparedWithdrawMessageB64
+            : leg === 'deposit'
+              ? op.preparedDepositMessageB64
+              : op.preparedRecoveryMessageB64;
+    if (!expectedMsgB64) {
+      throw new DomainConflictError(
+        'MISSING_PREPARED_MESSAGE',
+        `No server-prepared unsigned message persisted for ${operationId}/${leg}`,
+      );
+    }
+    const verified = await verifySignedTransactionAgainstPrepared({
+      signedWireBytes: params.signedWireBytes,
+      expectedUnsignedMessageB64: expectedMsgB64,
+      expectedOwner: op.ownerId,
+      expectedSubmittedSignature: params.submittedSignature,
+    });
+    const updated =
+      leg === 'spot' || leg === 'perp'
+        ? this.coordinator.markLegSigned(operationId, leg, verified.signature)
+        : this.coordinator.markSigned(operationId, verified.signature);
+    return {
+      operation: updated,
+      signature: verified.signature,
+      wireBase64: verified.wireBase64,
+    };
   }
 
   markSigned(operationId: string, txSignature: string): OperationRecord {
@@ -353,15 +572,35 @@ export class StrategyApplicationService {
     return this.coordinator.markLegSubmitted(operationId, leg, txLifecycle);
   }
 
+  recordLegReceipt(receipt: PersistedLegReceipt): OperationRecord {
+    return this.coordinator.recordLegReceipt(receipt);
+  }
+
   markOutcomeUnknown(operationId: string, errorCode: string): OperationRecord {
     return this.coordinator.markOutcomeUnknown(operationId, errorCode);
+  }
+
+  resolveUnresolvedOperation(
+    operationId: string,
+    params: {
+      outcome: 'SUCCEEDED' | 'FAILED';
+      recoveryReceipt?: PersistedLegReceipt;
+      summaryCode?: string;
+    },
+  ): OperationRecord {
+    return this.coordinator.resolveUnresolvedOperation(operationId, params);
   }
 
   reconcileTerminal(
     operationId: string,
     outcome: 'SUCCEEDED' | 'FAILED' | 'CANCELED',
     txLifecycle: OperationRecord['txLifecycle'],
-    evidence?: { txSignature?: string; postconditionsVerified?: boolean },
+    evidence?: {
+      txSignature?: string;
+      postconditionsVerified?: boolean;
+      receiptVerified?: boolean;
+      unresolvedCapitalResolved?: boolean;
+    },
   ): OperationRecord {
     return this.coordinator.reconcileTerminal(operationId, outcome, txLifecycle, evidence);
   }

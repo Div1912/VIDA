@@ -1,10 +1,13 @@
 import {
+  address,
   appendTransactionMessageInstructions,
   compressTransactionMessageUsingAddressLookupTables,
   createSolanaRpc,
   createTransactionMessage,
   fetchAddressesForLookupTables,
+  getAddressEncoder,
   getBase64EncodedWireTransaction,
+  getProgramDerivedAddress,
   getSignatureFromTransaction,
   pipe,
   setTransactionMessageFeePayerSigner,
@@ -202,27 +205,76 @@ export class LocalSolanaTransport {
     };
   }
 
+  async readWithRetry<T>(fn: () => Promise<T>): Promise<T> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await fn();
+      } catch (err) {
+        lastErr = err;
+        await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+      }
+    }
+    throw lastErr;
+  }
+
   async getSolBalance(owner: Address): Promise<bigint> {
-    return (await this.rpc.getBalance(owner, { commitment: 'confirmed' }).send()).value;
+    return this.readWithRetry(
+      async () => (await this.rpc.getBalance(owner, { commitment: 'confirmed' }).send()).value,
+    );
   }
 
   async getTokenBalance(owner: Address, mint: Address): Promise<bigint> {
-    const res = await this.rpc
-      .getTokenAccountsByOwner(owner, { mint }, { encoding: 'jsonParsed', commitment: 'confirmed' })
-      .send();
+    const ata = await this.findAssociatedTokenAddress(owner, mint);
+    const directInfo = await this.readWithRetry(() =>
+      this.rpc.getAccountInfo(ata, { encoding: 'jsonParsed', commitment: 'confirmed' }).send(),
+    );
+    const parsedAmt = (
+      directInfo.value?.data as
+        | { parsed?: { info?: { tokenAmount?: { amount?: string } } } }
+        | undefined
+    )?.parsed?.info?.tokenAmount?.amount;
+    if (parsedAmt !== undefined) {
+      return BigInt(parsedAmt);
+    }
+
+    const res = await this.readWithRetry(() =>
+      this.rpc
+        .getTokenAccountsByOwner(owner, { mint }, { encoding: 'jsonParsed', commitment: 'confirmed' })
+        .send(),
+    );
     if (res.value.length === 0) return 0n;
-    const info = res.value[0].account.data.parsed.info as { tokenAmount: { amount: string } };
-    return BigInt(info.tokenAmount.amount);
+    return res.value.reduce((acc, item) => {
+      const info = item.account.data.parsed.info as { tokenAmount: { amount: string } };
+      return acc + BigInt(info.tokenAmount.amount);
+    }, 0n);
+  }
+
+  async findAssociatedTokenAddress(owner: Address, mint: Address): Promise<Address> {
+    const encoder = getAddressEncoder();
+    const [ata] = await getProgramDerivedAddress({
+      programAddress: address('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL'),
+      seeds: [
+        encoder.encode(owner),
+        encoder.encode(address('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA')),
+        encoder.encode(mint),
+      ],
+    });
+    return ata;
   }
 
   async getAccountBytes(pubkey: Address): Promise<Uint8Array | null> {
-    const res = await this.rpc.getAccountInfo(pubkey, { encoding: 'base64', commitment: 'confirmed' }).send();
+    const res = await this.readWithRetry(() =>
+      this.rpc.getAccountInfo(pubkey, { encoding: 'base64', commitment: 'confirmed' }).send(),
+    );
     if (!res.value) return null;
     return new Uint8Array(Buffer.from(res.value.data[0], 'base64'));
   }
 
   async getProcessedSlot(): Promise<bigint> {
-    const slot = (await this.rawRpcCall('getSlot', [{ commitment: 'processed' }])) as number;
+    const slot = (await this.readWithRetry(() =>
+      this.rawRpcCall('getSlot', [{ commitment: 'processed' }]),
+    )) as number;
     return BigInt(slot);
   }
 

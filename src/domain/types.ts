@@ -1,6 +1,11 @@
 export type ProductMode = 'TRADE' | 'MANAGED';
 export type ControlMode = 'MANUAL' | 'SUGGEST' | 'DELEGATED';
 export type OwnershipMode = 'INDIVIDUAL';
+export type ExecutionEnvironment =
+  | 'ISOLATED_SIMULATION'
+  | 'LOCAL_SURFPOOL'
+  | 'DEVNET_TEST'
+  | 'MAINNET_LIVE';
 
 export type RoundingMode = 'FLOOR' | 'CEIL' | 'TRUNC';
 
@@ -105,6 +110,8 @@ export interface DecisionInput {
   readonly productMode: ProductMode;
   readonly controlMode: ControlMode;
   readonly operationType?: 'ENTER_PAIR' | 'EXIT_PAIR' | 'WITHDRAW';
+  readonly environment?: ExecutionEnvironment;
+  readonly routeId?: string;
   readonly dataFreshness: DataFreshness;
   readonly authorityState: AuthorityState;
   readonly automationState: AutomationState;
@@ -116,6 +123,7 @@ export interface DecisionInput {
   readonly userInstructionText: string;
   readonly userPaused: boolean;
   readonly nowMs?: number;
+  readonly quoteId?: string;
   readonly quoteExpiresAtMs?: number;
 }
 
@@ -124,9 +132,83 @@ export interface IntentSpec {
   readonly ownerId: string;
   readonly accountId: string;
   readonly operationType: 'ENTER_PAIR' | 'EXIT_PAIR' | 'WITHDRAW';
+  readonly routeId?: string;
+  readonly environment?: ExecutionEnvironment;
   readonly canonicalPayloadHash: string;
   readonly reservedQuoteAtomic: bigint;
   readonly authoritativeAvailableQuoteAtomic?: bigint;
+  readonly quoteId?: string;
+  readonly quoteExpiresAtMs?: number;
+  readonly maxSlippageBps?: bigint;
+}
+
+export interface PersistedLegReceipt {
+  readonly operationId: string;
+  readonly leg: 'spot' | 'perp' | 'withdraw' | 'recovery_spot' | 'deposit';
+  readonly signature: string;
+  readonly slot: bigint;
+  readonly feeLamports: bigint;
+  readonly actualUsdcDeltaAtomic?: bigint;
+  readonly actualSolDeltaLamports?: bigint;
+  readonly rentLockedLamports?: bigint;
+  readonly reconciledPerpLots?: bigint;
+  readonly reconciledCollateralAtomic?: bigint;
+  readonly verifiedAtMs: number;
+  readonly rawSummary?: string;
+}
+
+export interface ReconciledSettlementBreakdown {
+  readonly openingSpotUsdcAtomic: bigint;
+  readonly openingPerpCollateralAtomic: bigint;
+  readonly openingAllocationNote: string;
+  readonly spotExitProceedsUsdcAtomic: bigint;
+  readonly spotNetUsdcPnlAtomic: bigint;
+  readonly perpCollateralBeforeAtomic: bigint;
+  readonly perpCollateralAfterAtomic: bigint;
+  readonly perpRealizedPnlAtomic: bigint;
+  readonly settledFundingAtomic: bigint | null;
+  readonly fundingCompleteness: 'COMPLETE' | 'INCOMPLETE_LOCAL_FIXTURE';
+  readonly valuationCompleteness: 'COMPLETE' | 'INCOMPLETE_FUNDING_OR_VALUATION';
+  readonly spotTxFeesLamports: bigint;
+  readonly perpTxFeesLamports: bigint;
+  readonly withdrawalTxFeesLamports: bigint;
+  readonly netRentLockedLamports: bigint;
+  readonly remainingSpotObligationAtoms: bigint;
+  readonly remainingPerpObligationLots: bigint;
+  readonly remainingWithdrawalObligationAtomic: bigint;
+  readonly deliveredOwnerPayoutAtomic: bigint;
+  readonly payoutAssetMint: string;
+  readonly payoutTxSignature?: string;
+}
+
+export interface PersistedStrategyRecord {
+  readonly strategyId: string;
+  readonly accountId: string;
+  readonly ownerId: string;
+  readonly enterOperationId: string;
+  readonly exitOperationId?: string;
+  readonly spotMint: string;
+  readonly baseMint: string;
+  readonly perpCollateralMint: string;
+  readonly lifecycle: StrategyLifecycle;
+  readonly openingSpotUsdcAtomic: bigint;
+  readonly perpDepositFakeUsdcAtomic: bigint;
+  readonly attributedSpotAtoms: bigint;
+  readonly signedPerpBaseLots: bigint;
+  readonly signedPerpBaseAtoms: bigint;
+  readonly residualBaseAtoms: bigint;
+  readonly hedgePolicyState: HedgePolicyState;
+  readonly marginPolicyState: HedgePolicyState;
+  readonly venueCollateralBeforeAtomic: bigint;
+  readonly venueCollateralAfterAtomic: bigint;
+  readonly spotEntryUsdcDeltaAtomic: bigint;
+  readonly spotExitUsdcDeltaAtomic: bigint;
+  readonly spotFeesLamports: bigint;
+  readonly perpFeesLamports: bigint;
+  readonly fundingSettledAtomic: bigint | null;
+  readonly fundingCompleteness: 'COMPLETE' | 'INCOMPLETE_LOCAL_FIXTURE';
+  readonly userInstructionText: string;
+  readonly updatedAtMs: number;
 }
 
 export interface OperationRecord {
@@ -135,32 +217,53 @@ export interface OperationRecord {
   readonly ownerId: string;
   readonly accountId: string;
   readonly operationType: IntentSpec['operationType'];
+  readonly routeId: string;
+  readonly environment: ExecutionEnvironment;
   readonly canonicalPayloadHash: string;
   readonly decisionHash: string;
   readonly accountRevision: number;
   readonly policyVersion: number;
   readonly reservedQuoteAtomic: bigint;
+  readonly quoteId?: string;
+  readonly quoteExpiresAtMs?: number;
+  readonly maxSlippageBps?: bigint;
   lifecycle: OperationLifecycle;
   txLifecycle: TransactionLifecycle;
   spotTxLifecycle: TransactionLifecycle;
   perpTxLifecycle: TransactionLifecycle;
   spotOrderLifecycle: OrderLifecycle;
   perpOrderLifecycle: OrderLifecycle;
+  preparedSpotMessageB64?: string;
+  preparedPerpMessageB64?: string;
+  preparedWithdrawMessageB64?: string;
+  preparedDepositMessageB64?: string;
+  preparedRecoveryMessageB64?: string;
   txSignature?: string;
   spotTxSignature?: string;
   perpTxSignature?: string;
+  spotReceiptVerified: boolean;
+  perpReceiptVerified: boolean;
+  hasUnresolvedEffects: boolean;
+  reconciledSpotAtoms?: bigint;
+  reconciledPerpLots?: bigint;
   lastErrorCode?: string;
+  readonly createdAtMs: number;
+  updatedAtMs: number;
 }
 
 export interface WithdrawalRecord {
   readonly withdrawalId: string;
   readonly operationId: string;
+  readonly strategyId?: string;
   readonly accountId: string;
   readonly destination: string;
+  readonly assetMint?: string;
   readonly mode: 'EXACT_NET' | 'ALL';
   readonly requestedQuoteAtomic: bigint;
   deliveredQuoteAtomic: bigint;
   stage: WithdrawalStage;
+  cooldownUnlockSlot?: bigint;
   blockedReason?: string;
   payoutTxSignature?: string;
+  settlementBreakdown?: ReconciledSettlementBreakdown;
 }
