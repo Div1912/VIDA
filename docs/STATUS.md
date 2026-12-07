@@ -1,25 +1,24 @@
 # VIDA status
 
 **Updated:** 2026-12-07  
-**Active Gate:** **P4, P5, and P6 Local/Read-Only Scopes Completed** (`53/53` offline+HL tests, `3/3` Cargo, `8/8` Surfpool P3, `1/1` Surfpool SBF P4, Next.js build pass); ready for **P7 — Integrated Product & Release Evidence**; **DEPLOYED P0/P2 & HL WRITES REMAIN BLOCKED**
+**Active Gate:** **P7 Integrated Validation Complete Locally (`SIMULATED_LOCAL` Surfpool + CI)** — Trade (`40` offline, `8/8` Surfpool), Managed (`3/3` Cargo, `A1`–`A15` SBF `test:p4`, `P4.10`–`P5.5`), Hyperliquid Read-Only (`/info` `P6.1`–`P6.5`), and Integrated Desktop/Mobile Chromium E2E (`1/1`); **Public Deploy, Real Funds, Devnet `P0`/`P2`, `C09` Live Extension & HL EVM Writes REMAIN BLOCKED**
 
-## P4–P6 Checkpoint Summary
+## P7 Hardening & Validation Summary
 
-- **P4 Managed Authority ([vida-managed-authority.ts](file:///d:/Dev/VIDA/src/managed/vida-managed-authority.ts)):** Bound Jupiter refreshed quotes to on-chain `min_out_amount`, added zero-keeper `buildOwnerUnilateralRecoveryPlan`, and published `PROGRAM_ENFORCED` vs `VENUE_ENFORCED` vs `SERVICE_ONLY` controls (`P4.10`–`P4.12` + `npm run test:p4`).
-- **P5 Managed Lifecycle ([vida-managed-service.ts](file:///d:/Dev/VIDA/src/managed/vida-managed-service.ts), [sqlite-store.ts](file:///d:/Dev/VIDA/src/persistence/sqlite-store.ts), `app/api/managed/**`, [managed-dashboard.tsx](file:///d:/Dev/VIDA/components/managed-dashboard.tsx)):** Implemented non-pooled SQLite custody accounting, multi-worker lease locks, cost-aware `IDLE`/`HOLD`/`ENTER`/`UNWIND` evaluation, process-restart `UNKNOWN` recovery, owner pause/revocation preservation of open lots, external delta pause (`PAUSED_EXTERNAL_CHANGE`), multi-stage withdrawal tracking (`REQUESTED` → `CONFIRMED_PAID`), and top-level UI mode switching (`P5.1`–`P5.5`).
-- **P6 Hyperliquid Parity ([hyperliquid.ts](file:///d:/Dev/VIDA/src/adapters/hyperliquid.ts), `app/api/hyperliquid/route.ts`, [hyperliquid-parity-panel.tsx](file:///d:/Dev/VIDA/components/hyperliquid-parity-panel.tsx)):** Verified live `/info` `metaAndAssetCtxs`, `spotMetaAndAssetCtxs`, `clearinghouseState`, `spotClearinghouseState`, `userAbstraction` on Testnet/Mainnet read-only (`1h` funding, `szDecimals: 2`, `$10` min notional), cross-chain non-atomic leg decomposition, and fail-closed `501` blocking on order/agent/bridge writes (`P6.1`–`P6.5`).
+- **On-Chain Managed Flow & Verified Receipts (`src/managed/vida-managed-{runtime,service}.ts`, `app/api/managed/*`, `components/managed-dashboard.tsx`):** Removed fabricated deposit/payout paths; wired `INIT_ACCOUNT`, `OWNER_DEPOSIT_SPL`, `UPDATE_MANDATE`, `SET_PAUSED`, `REVOKE_KEEPER`, `OWNER_RECOVERY_UNWIND`, `PHOENIX_WITHDRAW_TO_CUSTODY`, `OWNER_WITHDRAW_SPL`, and live keeper cycles to `vida_managed.so` with Ed25519 + prepared-bytes + verified receipt checks and cumulative withdrawal reservations.
+- **Scoped Idempotency, Safe Reconciliation & Size-Aware Economics:** Enforced `UNIQUE(owner_address, idempotency_key)`, preserved `UNKNOWN_OUTCOME` until tx confirmation or expired-blockhash + unchanged state, removed hardcoded carry estimates, and added spot WSOL valuation + perp PnL + fee accounting (`settledFunding: null`).
+- **Rust `vida_managed` Hardening (`programs/vida_managed/src/*`):** Added on-chain `PerpAssetMap` mark price extraction, Jupiter owner-policy `min_out_amount` floor, cumulative keeper caps (`LEN = 373`), restricted keeper perp actions, and strict CPI checks (`A1`–`A15`).
+- **Hyperliquid Parity Precision & CI (`src/adapters/hyperliquid.ts`, `.github/workflows/ci.yml`, `docs/ACCEPTANCE_MAP.md`):** Enforced 5-sig-fig/`6 - szDecimals` prices and cross-chain hedge matching (`atomic: false`); added Rust tests to CI and mapped `FR01`–`NFR10`.
 
-## Verified Commands
+## Verified Commands (Post Code Edits)
 
-- `npm run typecheck`: **exit 0**
-- `npm test`: **53 passed, 0 failed, 0 skipped** (`P1`–`P6`, including live HL `/info` `P6.5`)
-- `npm run build`: **exit 0** (`next@15.5.12`, 15 API routes)
+- `cargo test -p vida_managed`: **3 passed, 0 failed** (`cargo build-sbf` `139K`)
+- `npm run test:p4`: **1 passed** (Surfpool SBF + `A1`–`A15`)
+- `npm run test:surfpool`: **8 passed** (`S2.1`–`S2.8`)
+- `npm run test:e2e`: **1 passed (41.3s)** (integrated Trade + Managed + Hyperliquid desktop+mobile)
+- `npm run typecheck`: **exit 0**; `npm test`: **53 passed, 0 skipped**; `npm run build`: **exit 0**
 
-## Outstanding Validation & Security Issues Recorded for P7
+## Recorded Blockers & Next Authorization Step
 
-1. **Managed API On-Chain Binding (`/api/managed/account`, `/api/managed/withdraw`):** Currently record `RECORD_DEPOSIT` & `CONFIRMED_PAID` state via authenticated JSON for P5 UI simulation; enforce prepared unsigned tx verification + on-chain receipt verification identically to Trade `/api/operations/*` before live use.
-2. **Playwright Integrated E2E & Accessibility (`P7`):** Expand `tests/e2e/trade-ui.spec.ts` across `Managed Mode` and `Hyperliquid Parity` tabs (desktop & mobile) and validate `ACCEPTANCE_MAP.md`.
-3. **Hyperliquid Writes, Bridge & Managed (`C10`–`C13`, `C15`):** EVM EIP-712 signer, funded Testnet execution, `approveAgent` Managed proof, and Arbitrum bridging remain **BLOCKED**.
-4. **Upgrade/Onboarding Trust & Deployed Gates:** `vida_managed` deployer upgrade authority & Phoenix fixture capability admin remain local; deployed Devnet/Testnet P0/P2 remain **BLOCKED**; `C09` remains **SIMULATED**.
-
-- **Exact Next Action:** Execute **P7 — Integrated Product & Release Evidence**.
+- **Blocked / Non-Local Gates:** Deployed `P0`/`P2`, third-party extension `C09`, Phoenix capability onboarding authority, missing Phoenix margin/funding metadata, local deployer upgrade authority, and Hyperliquid EVM EIP-712 / `approveAgent` / Arbitrum bridge remain **BLOCKED**.
+- **Exact Next Step:** Review `docs/EVIDENCE.md` deployment/authority plan and authorize specific Devnet/testnet infrastructure or EVM signer access before moving beyond local simulation.

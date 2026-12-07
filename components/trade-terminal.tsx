@@ -926,6 +926,17 @@ export default function TradeTerminal() {
           <ManagedDashboard
             connectedAddress={connected?.address ?? null}
             authAuthenticated={!!dash?.authSession?.authenticated}
+            signUnsignedTx={async (unsignedTxBase64: string) => {
+              if (!connected) throw new Error('Connect Solana browser wallet first');
+              const signed = await signUnsignedTxWithBrowserWallet({
+                connected,
+                unsignedTxBase64,
+              });
+              return signed.signedTxBase64;
+            }}
+            onChainMutated={async () => {
+              await refreshState(connected?.address);
+            }}
           />
         ) : productMode === 'PARITY' ? (
           <HyperliquidParityPanel />

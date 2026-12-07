@@ -210,6 +210,7 @@ export function buildExecuteJupiterSwapFromQuoteIx(params: {
   accountConfigPda: Address;
   custodySourceAta: Address;
   custodyDestAta: Address;
+  perpAssetMap: Address;
   quote: JupiterSwapQuote;
   expectedInputMint: Address;
   expectedOutputMint: Address;
@@ -232,6 +233,7 @@ export function buildExecuteJupiterSwapFromQuoteIx(params: {
     custodyPda: params.accountConfig.custodyPda,
     custodySourceAta: params.custodySourceAta,
     custodyDestAta: params.custodyDestAta,
+    perpAssetMap: params.perpAssetMap,
     inputAmount: params.quote.inAmountAtomic,
     minOutAmount: bound.minOutAmount,
     expectedInputMint: params.expectedInputMint,
@@ -353,6 +355,7 @@ export function buildOwnerUnilateralRecoveryPlan(params: {
       custodyPda: accountConfig.custodyPda,
       custodySourceAta: params.custodyWsolAta,
       custodyDestAta: params.custodyUsdcAta,
+      perpAssetMap: params.phoenixEnv.perpAssetMap,
       inputAmount: params.spotExitQuote.inAmountAtomic,
       minOutAmount: bound.minOutAmount,
       expectedInputMint: accountConfig.allowedWsolMint,

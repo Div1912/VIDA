@@ -22,9 +22,14 @@ export interface ManagedDecisionEvaluation {
   readonly action: ManagedKeeperActionKind;
   readonly reasonCode: string;
   readonly summary: string;
-  readonly expectedGrossCarryUsdcAtomic: bigint;
-  readonly estimatedCostsUsdcAtomic: bigint;
-  readonly expectedNetCarryUsdcAtomic: bigint;
+  readonly evaluatedNotionalUsdcAtomic: bigint;
+  readonly expectedGrossCarryUsdcAtomic: bigint | null;
+  readonly fundingRateStatus: 'UNAVAILABLE_IN_LOCAL_FIXTURE' | 'EXPLICIT_SCENARIO';
+  readonly estimatedTakerFeesUsdcAtomic: bigint;
+  readonly estimatedSlippageImpactUsdcAtomic: bigint;
+  readonly estimatedNetworkFeeLamports: bigint;
+  readonly estimatedTotalCostsUsdcAtomic: bigint;
+  readonly expectedNetCarryUsdcAtomic: bigint | null;
   readonly evaluatedAtMs: number;
   readonly dataAgeMs: number;
 }
@@ -50,16 +55,24 @@ export interface ManagedAccountRecord {
   readonly withdrawnToOwnerUsdcAtomic: bigint;
   readonly withdrawnToOwnerFakeUsdcAtomic: bigint;
   readonly externalCollateralDeltaAtomic: bigint;
+  readonly contributedPerpCollateralAtomic: bigint;
+  readonly spotCostBasisUsdcAtomic: bigint;
+  readonly spotRealizedProceedsUsdcAtomic: bigint;
   readonly custodyUsdcAtomic: bigint;
   readonly custodyWsolLamports: bigint;
+  readonly custodyWsolMarkValueUsdcAtomic: bigint;
   readonly custodyFakeUsdcAtomic: bigint;
   readonly phoenixCollateralAtomic: bigint;
   readonly phoenixSignedBaseLots: bigint;
+  readonly realizedPerpPnlUsdcAtomic: bigint;
+  readonly settledFundingUsdcAtomic: bigint | null;
+  readonly feesPaidLamports: bigint;
   readonly realizedNetPnlUsdcAtomic: bigint;
   readonly fundingStatus: 'UNAVAILABLE_IN_LOCAL_FIXTURE';
   readonly reconciliationStatus: ManagedReconciliationStatus;
   readonly authorityHealth: ManagedAuthorityHealth;
   readonly lastObservedSlot: bigint;
+  readonly onChainInitialized: boolean;
   readonly updatedAtMs: number;
 }
 
@@ -83,8 +96,10 @@ export interface ManagedOperationRecord {
   readonly accountRevision: number;
   readonly amountAtomic: bigint;
   readonly txSignature: string | null;
+  readonly lastValidBlockHeight: bigint | null;
   readonly status: ManagedOperationStatus;
   readonly preCustodyUsdcAtomic: bigint;
+  readonly preCustodyWsolLamports: bigint;
   readonly preCustodyFakeUsdcAtomic: bigint;
   readonly prePhoenixBaseLots: bigint;
   readonly prePhoenixCollateralAtomic: bigint;
@@ -148,4 +163,25 @@ export interface ManagedKeeperLease {
   readonly leaseToken: string;
   readonly acquiredAtMs: number;
   readonly expiresAtMs: number;
+}
+
+export interface ManagedPreparedTxBinding {
+  readonly txId: string;
+  readonly ownerAddress: string;
+  readonly actionKind:
+    | 'INIT_ACCOUNT'
+    | 'OWNER_DEPOSIT_SPL'
+    | 'UPDATE_MANDATE'
+    | 'SET_PAUSED'
+    | 'REVOKE_KEEPER'
+    | 'OWNER_RECOVERY_UNWIND'
+    | 'PHOENIX_WITHDRAW_TO_CUSTODY'
+    | 'OWNER_WITHDRAW_SPL';
+  readonly programId: string;
+  readonly expectedMessageBase64: string;
+  readonly expectedTxHash: string;
+  readonly lastValidBlockHeight: bigint;
+  readonly metadataJson: string;
+  readonly createdAtMs: number;
+  readonly consumedAtMs: number | null;
 }

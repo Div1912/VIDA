@@ -2,8 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { extractSessionTokenFromRequest } from '../../../../src/runtime/auth.js';
 import { getVidaTradeRuntime } from '../../../../src/runtime/trade-service.js';
 import {
+  ensureManagedProgramOnSurfpool,
+  executeManagedKeeperCycleOnChain,
   getVidaManagedService,
   readLiveManagedMarketInputs,
+  readLiveManagedOnChainSnapshot,
+  reconcileManagedOperationsOnChain,
   serializeManagedJson,
 } from '../../../../src/managed/vida-managed-runtime.js';
 import { ManagedDomainError } from '../../../../src/managed/vida-managed-service.js';
@@ -22,31 +26,55 @@ export async function POST(req: NextRequest) {
     }
 
     const body = (await req.json()) as {
-      action: 'EVALUATE_AND_PREPARE' | 'DETECT_EXTERNAL_CHANGE';
+      action: 'EVALUATE' | 'RUN_KEEPER_ONCHAIN' | 'DETECT_EXTERNAL_CHANGE' | 'RECONCILE_INFLIGHT';
       idempotencyKey?: string;
-      workerId?: string;
-      observedCustodyUsdcAtomic?: string;
-      observedCustodyFakeUsdcAtomic?: string;
-      observedPhoenixCollateralAtomic?: string;
+      scenarioFundingCarryUsdcAtomic?: string;
     };
 
     const managed = getVidaManagedService();
-    if (body.action === 'DETECT_EXTERNAL_CHANGE') {
-      const result = managed.detectExternalChange({
-        ownerAddress: session.address,
-        observedCustodyUsdcAtomic: BigInt(body.observedCustodyUsdcAtomic ?? '0'),
-        observedCustodyFakeUsdcAtomic: BigInt(body.observedCustodyFakeUsdcAtomic ?? '0'),
-        observedPhoenixCollateralAtomic: BigInt(body.observedPhoenixCollateralAtomic ?? '0'),
-      });
-      return NextResponse.json(serializeManagedJson(result));
+    const acct = managed.getManagedAccount(session.address);
+    if (!acct) {
+      throw new ManagedDomainError('MANAGED_ACCOUNT_NOT_FOUND', 'Initialize Managed PDA account first', 404);
     }
 
-    const market = await readLiveManagedMarketInputs();
-    const result = await managed.runKeeperCycle({
+    if (body.action === 'RECONCILE_INFLIGHT') {
+      const reconciled = await reconcileManagedOperationsOnChain(session.address);
+      return NextResponse.json(serializeManagedJson(reconciled));
+    }
+
+    if (body.action === 'DETECT_EXTERNAL_CHANGE') {
+      const programId = await ensureManagedProgramOnSurfpool();
+      const snap = await readLiveManagedOnChainSnapshot(session.address, programId);
+      const res = managed.detectExternalChange({
+        ownerAddress: session.address,
+        observedCustodyUsdcAtomic: snap.custodyUsdcAtomic,
+        observedCustodyFakeUsdcAtomic: snap.custodyFakeUsdcAtomic,
+        observedPhoenixCollateralAtomic: snap.phoenixCollateralAtomic,
+      });
+      return NextResponse.json(serializeManagedJson(res));
+    }
+
+    if (body.action === 'EVALUATE') {
+      const evalNotional =
+        acct.custodyUsdcAtomic > 0n
+          ? acct.custodyUsdcAtomic > acct.maxNotionalQuoteAtomic
+            ? acct.maxNotionalQuoteAtomic
+            : acct.custodyUsdcAtomic
+          : 10_000_000n;
+      const market = await readLiveManagedMarketInputs(
+        evalNotional,
+        body.scenarioFundingCarryUsdcAtomic ? BigInt(body.scenarioFundingCarryUsdcAtomic) : null,
+      );
+      const decision = managed.evaluateManagedDecision(acct, market);
+      return NextResponse.json(serializeManagedJson({ decision, market, account: acct }));
+    }
+
+    const result = await executeManagedKeeperCycleOnChain({
       ownerAddress: session.address,
-      workerId: body.workerId ?? 'api-keeper-evaluator',
-      idempotencyKey: body.idempotencyKey ?? `eval_${Math.floor(Date.now() / 5000)}`,
-      market,
+      idempotencyKey: body.idempotencyKey ?? `mk_${session.address.slice(0, 8)}_${Date.now()}`,
+      explicitScenarioFundingCarryUsdcAtomic: body.scenarioFundingCarryUsdcAtomic
+        ? BigInt(body.scenarioFundingCarryUsdcAtomic)
+        : null,
     });
     return NextResponse.json(serializeManagedJson(result));
   } catch (err) {

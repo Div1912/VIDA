@@ -50,6 +50,9 @@ mod tests {
             custody_trader_account: Pubkey::new_unique(),
             owner_deposited_usdc: 0,
             owner_deposited_fake_usdc: 0,
+            keeper_deployed_spot_usdc: 0,
+            keeper_deployed_perp_collateral: 0,
+            keeper_open_short_quote_notional: 0,
         }
     }
 
@@ -152,5 +155,9 @@ mod tests {
             processor::validate_perp_order_bounds(&cfg, 1, 20, 150_000, 150_000, 150),
             Err(ProgramError::Custom(error::VidaError::AmountLimitExceeded as u32))
         );
+        // Keeper owner-policy swap min_out calculation at 150_000 ticks ($150/SOL)
+        let fair_out = processor::compute_owner_policy_swap_min_out(15_000_000, 150_000, 150, true).unwrap();
+        // 15_000_000 * 1_000_000 / 150_000 = 100_000_000 lamports * 0.985 = 98_500_000
+        assert_eq!(fair_out, 98_500_000);
     }
 }

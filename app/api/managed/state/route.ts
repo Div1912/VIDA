@@ -2,8 +2,11 @@ import { NextRequest, NextResponse } from 'next/server';
 import { extractSessionTokenFromRequest } from '../../../../src/runtime/auth.js';
 import { getVidaTradeRuntime } from '../../../../src/runtime/trade-service.js';
 import {
+  ensureManagedProgramOnSurfpool,
+  getLocalTestKeeperSigner,
   getVidaManagedService,
   readLiveManagedMarketInputs,
+  readLiveManagedOnChainSnapshot,
   serializeManagedJson,
 } from '../../../../src/managed/vida-managed-runtime.js';
 
@@ -33,9 +36,43 @@ export async function GET(req: NextRequest) {
 
     const effectiveWallet = requestedWallet ?? session?.address;
     const managed = getVidaManagedService();
-    const market = effectiveWallet ? await readLiveManagedMarketInputs() : null;
-    const state = managed.getDashboardManagedState(effectiveWallet, 'LOCAL_SURFPOOL', market);
-    return NextResponse.json(serializeManagedJson({ ...state, market }));
+    const localKeeper = await getLocalTestKeeperSigner();
+    const programId = await ensureManagedProgramOnSurfpool().catch(() => null);
+
+    let market = null;
+    if (effectiveWallet) {
+      const existing = managed.getManagedAccount(effectiveWallet);
+      const evalNotional =
+        existing && existing.custodyUsdcAtomic > 0n
+          ? existing.custodyUsdcAtomic > existing.maxNotionalQuoteAtomic
+            ? existing.maxNotionalQuoteAtomic
+            : existing.custodyUsdcAtomic
+          : 10_000_000n;
+      market = await readLiveManagedMarketInputs(evalNotional);
+
+      if (existing && programId) {
+        try {
+          const snap = await readLiveManagedOnChainSnapshot(effectiveWallet, programId);
+          managed.syncFromChainSnapshot({ ownerAddress: effectiveWallet, snapshot: snap });
+        } catch {
+          // AccountConfig may not yet be initialized on-chain
+        }
+      }
+    }
+
+    const state = managed.getDashboardManagedState(
+      effectiveWallet,
+      programId ? 'LOCAL_SURFPOOL' : 'DEPLOYED_DEVNET_BLOCKED',
+      market,
+    );
+    return NextResponse.json(
+      serializeManagedJson({
+        ...state,
+        market,
+        programId,
+        localTestKeeperAddress: localKeeper.address,
+      }),
+    );
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : 'Failed to load managed state' },

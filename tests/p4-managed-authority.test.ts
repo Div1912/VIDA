@@ -135,6 +135,9 @@ test('P4.11 — Jupiter refreshed-quote min_out_amount binding enforces slippage
     custodyTraderAccount: pdas.traderPda,
     ownerDepositedUsdc: 20_000_000n,
     ownerDepositedFakeUsdc: 20_000_000n,
+    keeperDeployedSpotUsdc: 0n,
+    keeperDeployedPerpCollateral: 0n,
+    keeperOpenShortQuoteNotional: 0n,
   };
 
   // Valid quote binds exact minOutAmount = 35_000_000 * 9900 / 10000 = 34_650_000
@@ -145,6 +148,7 @@ test('P4.11 — Jupiter refreshed-quote min_out_amount binding enforces slippage
     accountConfigPda: pdas.accountConfigPda,
     custodySourceAta: address(MAINNET_USDC_MINT),
     custodyDestAta: address(WSOL_MINT),
+    perpAssetMap: makePhoenixEnv().perpAssetMap,
     quote: makeFakeQuote(),
     expectedInputMint: address(MAINNET_USDC_MINT),
     expectedOutputMint: address(WSOL_MINT),
@@ -224,6 +228,9 @@ test('P4.12 — Owner unilateral recovery plan binds revision & nonces without k
     custodyTraderAccount: pdas.traderPda,
     ownerDepositedUsdc: 15_000_000n,
     ownerDepositedFakeUsdc: 15_000_000n,
+    keeperDeployedSpotUsdc: 0n,
+    keeperDeployedPerpCollateral: 0n,
+    keeperOpenShortQuoteNotional: 0n,
   };
 
   const exitQuote = makeFakeQuote({

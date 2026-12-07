@@ -62,6 +62,9 @@ export interface VidaAccountConfig {
   readonly custodyTraderAccount: Address;
   readonly ownerDepositedUsdc: bigint;
   readonly ownerDepositedFakeUsdc: bigint;
+  readonly keeperDeployedSpotUsdc: bigint;
+  readonly keeperDeployedPerpCollateral: bigint;
+  readonly keeperOpenShortQuoteNotional: bigint;
 }
 
 class BorshWriter {
@@ -128,8 +131,8 @@ class BorshWriter {
 }
 
 export function decodeVidaAccountConfig(data: Uint8Array): VidaAccountConfig {
-  if (data.length !== 349) {
-    throw new Error(`Invalid VidaAccountConfig length ${data.length}, expected 349`);
+  if (data.length !== 373) {
+    throw new Error(`Invalid VidaAccountConfig length ${data.length}, expected 373`);
   }
   const disc = Buffer.from(data.subarray(0, 8)).toString('ascii');
   if (disc !== 'VIDAACCT') {
@@ -170,6 +173,12 @@ export function decodeVidaAccountConfig(data: Uint8Array): VidaAccountConfig {
   const ownerDepositedUsdc = view.getBigUint64(off, true);
   off += 8;
   const ownerDepositedFakeUsdc = view.getBigUint64(off, true);
+  off += 8;
+  const keeperDeployedSpotUsdc = view.getBigUint64(off, true);
+  off += 8;
+  const keeperDeployedPerpCollateral = view.getBigUint64(off, true);
+  off += 8;
+  const keeperOpenShortQuoteNotional = view.getBigUint64(off, true);
   return {
     discriminator: disc,
     owner,
@@ -192,6 +201,9 @@ export function decodeVidaAccountConfig(data: Uint8Array): VidaAccountConfig {
     custodyTraderAccount,
     ownerDepositedUsdc,
     ownerDepositedFakeUsdc,
+    keeperDeployedSpotUsdc,
+    keeperDeployedPerpCollateral,
+    keeperOpenShortQuoteNotional,
   };
 }
 
@@ -648,6 +660,7 @@ export function buildExecuteJupiterSwapIx(params: {
   custodyPda: Address;
   custodySourceAta: Address;
   custodyDestAta: Address;
+  perpAssetMap: Address;
   inputAmount: bigint;
   minOutAmount: bigint;
   expectedInputMint: Address;
@@ -697,6 +710,7 @@ export function buildExecuteJupiterSwapIx(params: {
       },
       { address: params.custodySourceAta, role: AccountRole.WRITABLE },
       { address: params.custodyDestAta, role: AccountRole.WRITABLE },
+      { address: params.perpAssetMap, role: AccountRole.READONLY },
       ...forwarded,
     ],
     data,

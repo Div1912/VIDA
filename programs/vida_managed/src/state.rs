@@ -29,6 +29,9 @@ pub struct AccountConfig {
     pub custody_trader_account: Pubkey,
     pub owner_deposited_usdc: u64,
     pub owner_deposited_fake_usdc: u64,
+    pub keeper_deployed_spot_usdc: u64,
+    pub keeper_deployed_perp_collateral: u64,
+    pub keeper_open_short_quote_notional: u64,
 }
 
 impl AccountConfig {
@@ -52,7 +55,10 @@ impl AccountConfig {
         + 32 // allowed_perp_market
         + 32 // custody_trader_account
         + 8  // owner_deposited_usdc
-        + 8; // owner_deposited_fake_usdc
+        + 8  // owner_deposited_fake_usdc
+        + 8  // keeper_deployed_spot_usdc
+        + 8  // keeper_deployed_perp_collateral
+        + 8; // keeper_open_short_quote_notional
 
     pub fn unpack_checked(data: &[u8]) -> Result<Self, ProgramError> {
         if data.len() != Self::LEN || data[..8] != ACCOUNT_DISCRIMINATOR {

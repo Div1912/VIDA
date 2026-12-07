@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { address } from '@solana/kit';
 import type { VidaSqliteStore } from '../persistence/sqlite-store.js';
 import { describeManagedTrustModel, type ManagedTrustAndUpgradeModel } from './vida-managed-authority.js';
+import { deriveVidaManagedAddresses } from './vida-managed-client.js';
 import {
   type ManagedAccountRecord,
   type ManagedAuthorityHealth,
@@ -9,9 +11,7 @@ import {
   type ManagedWithdrawalRequest,
   type MandateMode,
 } from './vida-managed-types.js';
-import { address } from '@solana/kit';
 import { SYSTEM_PROGRAM_ID } from './vida-program-constants.js';
-import { deriveVidaManagedAddresses } from './vida-managed-client.js';
 
 export const DEFAULT_MANAGED_PROGRAM_ID = 'FAXEWvvgppcHEzfnsaWryVCwGLbmfwpu67iDqApG4BaR';
 export const DEFAULT_MANAGED_DATA_MAX_AGE_MS = 60_000;
@@ -31,9 +31,14 @@ export class ManagedDomainError extends Error {
 export interface ManagedMarketInputs {
   readonly observedAtMs: number;
   readonly currentSlot: bigint;
-  readonly expectedGrossCarryUsdcAtomic: bigint;
-  readonly estimatedRoundTripCostsUsdcAtomic: bigint;
-  readonly solMarkPriceUsdcPerSol?: number;
+  readonly evaluatedNotionalUsdcAtomic: bigint;
+  /** Null when venue does not publish live historical/current funding settlement (Phoenix local fixture). */
+  readonly expectedFundingCarryUsdcAtomic: bigint | null;
+  readonly fundingRateStatus: 'UNAVAILABLE_IN_LOCAL_FIXTURE' | 'EXPLICIT_SCENARIO';
+  readonly estimatedTakerFeesUsdcAtomic: bigint;
+  readonly estimatedSlippageImpactUsdcAtomic: bigint;
+  readonly estimatedNetworkFeeLamports: bigint;
+  readonly solMarkPriceUsdcPerSol: number | null;
   readonly marketHealthy: boolean;
 }
 
@@ -50,14 +55,27 @@ export interface ManagedOnChainSnapshot {
   readonly phoenixCollateralAtomic: bigint;
   readonly phoenixSignedBaseLots: bigint;
   readonly currentSlot: bigint;
+  readonly solMarkPriceUsdcPerSol?: number | null;
 }
 
 export interface ManagedExecutorResult {
   readonly outcome: 'CONFIRMED' | 'UNKNOWN_TIMEOUT' | 'FAILED_NO_EFFECT';
   readonly txSignature: string | null;
+  readonly lastValidBlockHeight?: bigint | null;
+  readonly spotCostDeltaUsdcAtomic?: bigint;
+  readonly spotProceedsDeltaUsdcAtomic?: bigint;
+  readonly perpContributedDeltaAtomic?: bigint;
+  readonly perpWithdrawnDeltaAtomic?: bigint;
+  readonly feesPaidLamports?: bigint;
   readonly postChainSnapshot?: Partial<ManagedOnChainSnapshot>;
   readonly note: string;
 }
+
+export type ManagedTxVerificationStatus =
+  | 'CONFIRMED_SUCCESS'
+  | 'CONFIRMED_ERROR'
+  | 'NOT_FOUND_BLOCKHASH_ACTIVE'
+  | 'NOT_FOUND_BLOCKHASH_EXPIRED';
 
 export interface ManagedNetPerformanceSummary {
   readonly ownerDepositedUsdcAtomic: bigint;
@@ -66,10 +84,27 @@ export interface ManagedNetPerformanceSummary {
   readonly withdrawnToOwnerFakeUsdcAtomic: bigint;
   readonly externalCollateralExcludedAtomic: bigint;
   readonly currentCustodyUsdcAtomic: bigint;
+  readonly currentCustodyWsolLamports: bigint;
+  readonly currentCustodyWsolMarkValueUsdcAtomic: bigint;
   readonly currentCustodyFakeUsdcAtomic: bigint;
   readonly currentPhoenixCollateralAtomic: bigint;
+  readonly spotCostBasisUsdcAtomic: bigint;
+  readonly spotRealizedProceedsUsdcAtomic: bigint;
+  readonly spotNetPnlUsdcAtomic: bigint;
+  readonly realizedPerpPnlUsdcAtomic: bigint;
+  readonly settledFundingUsdcAtomic: bigint | null;
+  readonly feesPaidLamports: bigint;
+  readonly feeCostEstimatedUsdcAtomic: bigint;
   readonly realizedNetPnlUsdcAtomic: bigint;
   readonly fundingStatus: 'UNAVAILABLE_IN_LOCAL_FIXTURE';
+}
+
+export function priceLamportsInUsdcAtomic(lamports: bigint, markPriceUsdPerSol: number | null | undefined): bigint {
+  if (lamports <= 0n || !markPriceUsdPerSol || !Number.isFinite(markPriceUsdPerSol) || markPriceUsdPerSol <= 0) {
+    return 0n;
+  }
+  const usdMicros = BigInt(Math.round(markPriceUsdPerSol * 1_000_000));
+  return (lamports * usdMicros) / 1_000_000_000n;
 }
 
 export class VidaManagedService {
@@ -94,13 +129,31 @@ export class VidaManagedService {
     maxSlippageBps?: number;
     minExpectedCarryHurdleAtomic?: bigint;
     programId?: string;
+    onChainInitialized?: boolean;
+    initTxSignature?: string;
     nowMs?: number;
   }): Promise<ManagedAccountRecord> {
     const nowMs = params.nowMs ?? Date.now();
     const existing = this.store.loadManagedAccount(params.ownerAddress);
     if (existing) {
+      if (params.onChainInitialized && !existing.onChainInitialized) {
+        const updated: ManagedAccountRecord = {
+          ...existing,
+          programId: params.programId ?? existing.programId,
+          keeperAddress: params.keeperAddress ?? existing.keeperAddress,
+          mandateMode: params.mandateMode ?? existing.mandateMode,
+          delegationExpiresAtSec: params.delegationExpiresAtSec ?? existing.delegationExpiresAtSec,
+          maxNotionalQuoteAtomic: params.maxNotionalQuoteAtomic ?? existing.maxNotionalQuoteAtomic,
+          maxSlippageBps: params.maxSlippageBps ?? existing.maxSlippageBps,
+          onChainInitialized: true,
+          updatedAtMs: nowMs,
+        };
+        this.store.saveManagedAccount(updated);
+        return updated;
+      }
       return existing;
     }
+
     const programId = params.programId ?? this.defaultProgramId;
     const pdas = await deriveVidaManagedAddresses(address(programId), address(params.ownerAddress));
     const keeper = params.keeperAddress ?? SYSTEM_PROGRAM_ID;
@@ -134,16 +187,24 @@ export class VidaManagedService {
       withdrawnToOwnerUsdcAtomic: 0n,
       withdrawnToOwnerFakeUsdcAtomic: 0n,
       externalCollateralDeltaAtomic: 0n,
+      contributedPerpCollateralAtomic: 0n,
+      spotCostBasisUsdcAtomic: 0n,
+      spotRealizedProceedsUsdcAtomic: 0n,
       custodyUsdcAtomic: 0n,
       custodyWsolLamports: 0n,
+      custodyWsolMarkValueUsdcAtomic: 0n,
       custodyFakeUsdcAtomic: 0n,
       phoenixCollateralAtomic: 0n,
       phoenixSignedBaseLots: 0n,
+      realizedPerpPnlUsdcAtomic: 0n,
+      settledFundingUsdcAtomic: null,
+      feesPaidLamports: 0n,
       realizedNetPnlUsdcAtomic: 0n,
       fundingStatus: 'UNAVAILABLE_IN_LOCAL_FIXTURE',
       reconciliationStatus: 'CLEAN',
       authorityHealth,
       lastObservedSlot: 0n,
+      onChainInitialized: params.onChainInitialized ?? false,
       updatedAtMs: nowMs,
     };
 
@@ -153,9 +214,13 @@ export class VidaManagedService {
         eventId: `mev_acct_${record.ownerAddress}`,
         ownerAddress: record.ownerAddress,
         kind: 'ACCOUNT_CREATED',
-        summary: `Initialized non-pooled Custody PDA ${record.custodyPda} (${mode})`,
+        summary: `Initialized Custody PDA ${record.custodyPda} (${mode}, onChain=${record.onChainInitialized}${params.initTxSignature ? `, tx=${params.initTxSignature}` : ''})`,
         excludedFromPnl: true,
-        metadataJson: JSON.stringify({ accountConfigPda: record.accountConfigPda, mode }),
+        metadataJson: JSON.stringify({
+          accountConfigPda: record.accountConfigPda,
+          mode,
+          initTxSignature: params.initTxSignature ?? null,
+        }),
         createdAtMs: nowMs,
       });
     });
@@ -167,15 +232,70 @@ export class VidaManagedService {
     return this.store.loadManagedAccount(ownerAddress);
   }
 
+  syncFromChainSnapshot(params: {
+    ownerAddress: string;
+    snapshot: ManagedOnChainSnapshot;
+    nowMs?: number;
+  }): ManagedAccountRecord {
+    const nowMs = params.nowMs ?? Date.now();
+    return this.store.runInTransaction(() => {
+      const acct = this.requireAccount(params.ownerAddress);
+      const s = params.snapshot;
+      const wsolMarkVal = priceLamportsInUsdcAtomic(
+        s.custodyWsolLamports,
+        s.solMarkPriceUsdcPerSol ?? null,
+      );
+      const updated: ManagedAccountRecord = {
+        ...acct,
+        paused: s.paused,
+        keeperAddress: s.keeperAddress,
+        delegationExpiresAtSec: s.delegationExpiresAtSec,
+        policyVersion: s.policyVersion,
+        accountRevision: s.accountRevision,
+        nextAuthNonce: s.onChainNextAuthNonce,
+        custodyUsdcAtomic: s.custodyUsdcAtomic,
+        custodyWsolLamports: s.custodyWsolLamports,
+        custodyWsolMarkValueUsdcAtomic: wsolMarkVal,
+        custodyFakeUsdcAtomic: s.custodyFakeUsdcAtomic,
+        phoenixCollateralAtomic: s.phoenixCollateralAtomic,
+        phoenixSignedBaseLots: s.phoenixSignedBaseLots,
+        lastObservedSlot: s.currentSlot,
+        onChainInitialized: true,
+        authorityHealth: computeAuthorityHealth({
+          paused: s.paused,
+          keeperAddress: s.keeperAddress,
+          delegationExpiresAtSec: s.delegationExpiresAtSec,
+          nowSec: BigInt(Math.floor(nowMs / 1000)),
+        }),
+        updatedAtMs: nowMs,
+      };
+      this.store.saveManagedAccount(updated);
+      return updated;
+    });
+  }
+
   recordOwnerDeposit(params: {
     ownerAddress: string;
     usdcAtomic: bigint;
     fakeUsdcAtomic: bigint;
     depositSignature: string;
+    feeLamports?: bigint;
+    postChainSnapshot?: Partial<ManagedOnChainSnapshot>;
     nowMs?: number;
   }): ManagedAccountRecord {
-    if (params.usdcAtomic < 0n || params.fakeUsdcAtomic < 0n || (params.usdcAtomic === 0n && params.fakeUsdcAtomic === 0n)) {
+    if (
+      params.usdcAtomic < 0n ||
+      params.fakeUsdcAtomic < 0n ||
+      (params.usdcAtomic === 0n && params.fakeUsdcAtomic === 0n)
+    ) {
       throw new ManagedDomainError('INVALID_DEPOSIT_AMOUNT', 'Deposit amount must be positive', 400);
+    }
+    if (!params.depositSignature || params.depositSignature.trim().length < 8) {
+      throw new ManagedDomainError(
+        'MISSING_VERIFIED_DEPOSIT_SIGNATURE',
+        'Verified Solana deposit transaction signature is required',
+        400,
+      );
     }
     const nowMs = params.nowMs ?? Date.now();
     return this.store.runInTransaction(() => {
@@ -186,12 +306,15 @@ export class VidaManagedService {
         return acct;
       }
 
+      const snap = params.postChainSnapshot;
       const updated: ManagedAccountRecord = {
         ...acct,
         ownerDepositedUsdcAtomic: acct.ownerDepositedUsdcAtomic + params.usdcAtomic,
         ownerDepositedFakeUsdcAtomic: acct.ownerDepositedFakeUsdcAtomic + params.fakeUsdcAtomic,
-        custodyUsdcAtomic: acct.custodyUsdcAtomic + params.usdcAtomic,
-        custodyFakeUsdcAtomic: acct.custodyFakeUsdcAtomic + params.fakeUsdcAtomic,
+        custodyUsdcAtomic: snap?.custodyUsdcAtomic ?? acct.custodyUsdcAtomic + params.usdcAtomic,
+        custodyFakeUsdcAtomic: snap?.custodyFakeUsdcAtomic ?? acct.custodyFakeUsdcAtomic + params.fakeUsdcAtomic,
+        feesPaidLamports: acct.feesPaidLamports + (params.feeLamports ?? 0n),
+        lastObservedSlot: snap?.currentSlot ?? acct.lastObservedSlot,
         updatedAtMs: nowMs,
       };
       this.store.saveManagedAccount(updated);
@@ -199,7 +322,7 @@ export class VidaManagedService {
         eventId,
         ownerAddress: acct.ownerAddress,
         kind: 'OWNER_DEPOSIT',
-        summary: `Owner deposited ${params.usdcAtomic.toString()} USDC + ${params.fakeUsdcAtomic.toString()} fakeUsdc (excluded from Net PnL)`,
+        summary: `Verified owner deposit ${params.usdcAtomic.toString()} USDC + ${params.fakeUsdcAtomic.toString()} fakeUsdc (${params.depositSignature}; excluded from Net PnL)`,
         excludedFromPnl: true,
         metadataJson: JSON.stringify({
           depositSignature: params.depositSignature,
@@ -221,18 +344,25 @@ export class VidaManagedService {
     maxNotionalQuoteAtomic?: bigint;
     maxSlippageBps?: number;
     minExpectedCarryHurdleAtomic?: bigint;
+    txSignature?: string;
+    postChainSnapshot?: Partial<ManagedOnChainSnapshot>;
     nowMs?: number;
   }): ManagedAccountRecord {
     const nowMs = params.nowMs ?? Date.now();
     return this.store.runInTransaction(() => {
       const acct = this.requireAccount(params.ownerAddress);
-      let next = { ...acct, updatedAtMs: nowMs };
+      const snap = params.postChainSnapshot;
+      let next = {
+        ...acct,
+        lastObservedSlot: snap?.currentSlot ?? acct.lastObservedSlot,
+        updatedAtMs: nowMs,
+      };
 
       if (params.action === 'PAUSE') {
         next = {
           ...next,
-          paused: true,
-          accountRevision: acct.accountRevision + 1,
+          paused: snap?.paused ?? true,
+          accountRevision: snap?.accountRevision ?? acct.accountRevision + 1,
           reconciliationStatus:
             acct.reconciliationStatus === 'PAUSED_EXTERNAL_CHANGE'
               ? 'PAUSED_EXTERNAL_CHANGE'
@@ -246,7 +376,10 @@ export class VidaManagedService {
           kind: 'OWNER_PAUSED',
           summary: `Owner paused keeper delegation (rev ${next.accountRevision}); open lots remain ${acct.phoenixSignedBaseLots.toString()}`,
           excludedFromPnl: true,
-          metadataJson: JSON.stringify({ openBaseLots: acct.phoenixSignedBaseLots.toString() }),
+          metadataJson: JSON.stringify({
+            openBaseLots: acct.phoenixSignedBaseLots.toString(),
+            txSignature: params.txSignature ?? null,
+          }),
           createdAtMs: nowMs,
         });
       } else if (params.action === 'REVOKE_KEEPER') {
@@ -255,7 +388,7 @@ export class VidaManagedService {
           keeperAddress: SYSTEM_PROGRAM_ID,
           delegationExpiresAtSec: 0n,
           mandateMode: 'MANUAL',
-          accountRevision: acct.accountRevision + 1,
+          accountRevision: snap?.accountRevision ?? acct.accountRevision + 1,
           authorityHealth: next.paused ? 'PAUSED' : 'REVOKED',
         };
         this.cancelPreparedOperations(acct.ownerAddress, nowMs, 'Owner revoked keeper delegation');
@@ -263,9 +396,12 @@ export class VidaManagedService {
           eventId: `mev_rev_${nowMs}_${randomUUID().slice(0, 6)}`,
           ownerAddress: acct.ownerAddress,
           kind: 'KEEPER_REVOKED',
-          summary: `Keeper revoked immediately (rev ${next.accountRevision}); open positions (${acct.phoenixSignedBaseLots.toString()} lots) are NOT closed automatically`,
+          summary: `Keeper revoked immediately (rev ${next.accountRevision}); open positions (${acct.phoenixSignedBaseLots.toString()} lots) remain intact`,
           excludedFromPnl: true,
-          metadataJson: JSON.stringify({ openBaseLots: acct.phoenixSignedBaseLots.toString() }),
+          metadataJson: JSON.stringify({
+            openBaseLots: acct.phoenixSignedBaseLots.toString(),
+            txSignature: params.txSignature ?? null,
+          }),
           createdAtMs: nowMs,
         });
       } else if (params.action === 'UNPAUSE' || params.action === 'RESUME_AFTER_RECONCILE') {
@@ -281,13 +417,13 @@ export class VidaManagedService {
         }
         next = {
           ...next,
-          paused: false,
+          paused: snap?.paused ?? false,
           reconciliationStatus: 'CLEAN',
-          accountRevision: acct.accountRevision + 1,
+          accountRevision: snap?.accountRevision ?? acct.accountRevision + 1,
           authorityHealth: computeAuthorityHealth({
-            paused: false,
-            keeperAddress: acct.keeperAddress,
-            delegationExpiresAtSec: acct.delegationExpiresAtSec,
+            paused: snap?.paused ?? false,
+            keeperAddress: snap?.keeperAddress ?? acct.keeperAddress,
+            delegationExpiresAtSec: snap?.delegationExpiresAtSec ?? acct.delegationExpiresAtSec,
             nowSec: BigInt(Math.floor(nowMs / 1000)),
           }),
         };
@@ -297,13 +433,16 @@ export class VidaManagedService {
           kind: 'RECONCILIATION_RECOVERY',
           summary: `Owner cleared pause/reconciliation flag (rev ${next.accountRevision})`,
           excludedFromPnl: true,
-          metadataJson: JSON.stringify({ accountRevision: next.accountRevision }),
+          metadataJson: JSON.stringify({
+            accountRevision: next.accountRevision,
+            txSignature: params.txSignature ?? null,
+          }),
           createdAtMs: nowMs,
         });
       } else {
         const newMode = params.mandateMode ?? acct.mandateMode;
-        const newKeeper = params.keeperAddress ?? acct.keeperAddress;
-        const newExpiry = params.delegationExpiresAtSec ?? acct.delegationExpiresAtSec;
+        const newKeeper = snap?.keeperAddress ?? params.keeperAddress ?? acct.keeperAddress;
+        const newExpiry = snap?.delegationExpiresAtSec ?? params.delegationExpiresAtSec ?? acct.delegationExpiresAtSec;
         const newMaxNotional = params.maxNotionalQuoteAtomic ?? acct.maxNotionalQuoteAtomic;
         const newMaxSlippage = params.maxSlippageBps ?? acct.maxSlippageBps;
         const newHurdle = params.minExpectedCarryHurdleAtomic ?? acct.minExpectedCarryHurdleAtomic;
@@ -315,10 +454,10 @@ export class VidaManagedService {
           maxNotionalQuoteAtomic: newMaxNotional,
           maxSlippageBps: newMaxSlippage,
           minExpectedCarryHurdleAtomic: newHurdle,
-          policyVersion: acct.policyVersion + 1,
-          accountRevision: acct.accountRevision + 1,
+          policyVersion: snap?.policyVersion ?? acct.policyVersion + 1,
+          accountRevision: snap?.accountRevision ?? acct.accountRevision + 1,
           authorityHealth: computeAuthorityHealth({
-            paused: acct.paused,
+            paused: next.paused,
             keeperAddress: newKeeper,
             delegationExpiresAtSec: newExpiry,
             nowSec: BigInt(Math.floor(nowMs / 1000)),
@@ -330,7 +469,11 @@ export class VidaManagedService {
           kind: 'MANDATE_UPDATED',
           summary: `Updated mandate (${newMode}, policy v${next.policyVersion}, max $${(Number(newMaxNotional) / 1e6).toFixed(2)}, ${newMaxSlippage} bps)`,
           excludedFromPnl: true,
-          metadataJson: JSON.stringify({ policyVersion: next.policyVersion, mode: newMode }),
+          metadataJson: JSON.stringify({
+            policyVersion: next.policyVersion,
+            mode: newMode,
+            txSignature: params.txSignature ?? null,
+          }),
           createdAtMs: nowMs,
         });
       }
@@ -404,39 +547,59 @@ export class VidaManagedService {
         action: 'BLOCKED_STALE_DATA',
         reasonCode: 'MISSING_OR_UNHEALTHY_MARKET_DATA',
         summary: 'Market data unavailable or unhealthy; fail-closed hold/block with zero new orders.',
-        expectedGrossCarryUsdcAtomic: 0n,
-        estimatedCostsUsdcAtomic: 0n,
-        expectedNetCarryUsdcAtomic: 0n,
+        evaluatedNotionalUsdcAtomic: 0n,
+        expectedGrossCarryUsdcAtomic: null,
+        fundingRateStatus: 'UNAVAILABLE_IN_LOCAL_FIXTURE',
+        estimatedTakerFeesUsdcAtomic: 0n,
+        estimatedSlippageImpactUsdcAtomic: 0n,
+        estimatedNetworkFeeLamports: 0n,
+        estimatedTotalCostsUsdcAtomic: 0n,
+        expectedNetCarryUsdcAtomic: null,
         evaluatedAtMs: nowMs,
         dataAgeMs: -1,
       };
     }
 
+    const networkFeeUsd = priceLamportsInUsdcAtomic(
+      market.estimatedNetworkFeeLamports,
+      market.solMarkPriceUsdcPerSol,
+    );
+    const totalCosts =
+      market.estimatedTakerFeesUsdcAtomic + market.estimatedSlippageImpactUsdcAtomic + networkFeeUsd;
+    const netCarry =
+      market.expectedFundingCarryUsdcAtomic !== null
+        ? market.expectedFundingCarryUsdcAtomic - totalCosts
+        : null;
+
+    const baseEval = {
+      evaluatedNotionalUsdcAtomic: market.evaluatedNotionalUsdcAtomic,
+      expectedGrossCarryUsdcAtomic: market.expectedFundingCarryUsdcAtomic,
+      fundingRateStatus: market.fundingRateStatus,
+      estimatedTakerFeesUsdcAtomic: market.estimatedTakerFeesUsdcAtomic,
+      estimatedSlippageImpactUsdcAtomic: market.estimatedSlippageImpactUsdcAtomic,
+      estimatedNetworkFeeLamports: market.estimatedNetworkFeeLamports,
+      estimatedTotalCostsUsdcAtomic: totalCosts,
+      expectedNetCarryUsdcAtomic: netCarry,
+      evaluatedAtMs: nowMs,
+    };
+
     const dataAgeMs = Math.max(0, nowMs - market.observedAtMs);
     if (dataAgeMs > DEFAULT_MANAGED_DATA_MAX_AGE_MS) {
       return {
+        ...baseEval,
         action: 'BLOCKED_STALE_DATA',
         reasonCode: 'STALE_MARKET_SNAPSHOT',
         summary: `Market snapshot age (${dataAgeMs}ms) exceeds freshness bound (${DEFAULT_MANAGED_DATA_MAX_AGE_MS}ms).`,
-        expectedGrossCarryUsdcAtomic: market.expectedGrossCarryUsdcAtomic,
-        estimatedCostsUsdcAtomic: market.estimatedRoundTripCostsUsdcAtomic,
-        expectedNetCarryUsdcAtomic:
-          market.expectedGrossCarryUsdcAtomic - market.estimatedRoundTripCostsUsdcAtomic,
-        evaluatedAtMs: nowMs,
         dataAgeMs,
       };
     }
 
     if (acct.reconciliationStatus === 'PAUSED_EXTERNAL_CHANGE') {
       return {
+        ...baseEval,
         action: 'RECONCILE_PAUSE',
         reasonCode: 'PAUSED_EXTERNAL_CHANGE',
         summary: 'External deposit/drift detected; automation paused until owner reconciles & resumes.',
-        expectedGrossCarryUsdcAtomic: market.expectedGrossCarryUsdcAtomic,
-        estimatedCostsUsdcAtomic: market.estimatedRoundTripCostsUsdcAtomic,
-        expectedNetCarryUsdcAtomic:
-          market.expectedGrossCarryUsdcAtomic - market.estimatedRoundTripCostsUsdcAtomic,
-        evaluatedAtMs: nowMs,
         dataAgeMs,
       };
     }
@@ -450,14 +613,10 @@ export class VidaManagedService {
     });
     if (health !== 'ACTIVE') {
       return {
+        ...baseEval,
         action: 'BLOCKED_AUTHORITY',
         reasonCode: `AUTHORITY_${health}`,
         summary: `Keeper delegation is ${health}; open positions (${acct.phoenixSignedBaseLots.toString()} lots) remain visible for owner recovery.`,
-        expectedGrossCarryUsdcAtomic: market.expectedGrossCarryUsdcAtomic,
-        estimatedCostsUsdcAtomic: market.estimatedRoundTripCostsUsdcAtomic,
-        expectedNetCarryUsdcAtomic:
-          market.expectedGrossCarryUsdcAtomic - market.estimatedRoundTripCostsUsdcAtomic,
-        evaluatedAtMs: nowMs,
         dataAgeMs,
       };
     }
@@ -465,81 +624,72 @@ export class VidaManagedService {
     const pendingWithdrawals = this.store
       .loadManagedWithdrawals(acct.ownerAddress)
       .filter((w) => w.stage === 'REQUESTED' || w.stage === 'UNWINDING_POSITIONS');
-    const netCarry = market.expectedGrossCarryUsdcAtomic - market.estimatedRoundTripCostsUsdcAtomic;
 
     if (pendingWithdrawals.length > 0 && (acct.phoenixSignedBaseLots !== 0n || acct.custodyWsolLamports > 0n)) {
       return {
+        ...baseEval,
         action: 'UNWIND_FOR_WITHDRAWAL',
         reasonCode: 'WITHDRAWAL_UNWIND_PRIORITY',
         summary: `Unwinding open position (${acct.phoenixSignedBaseLots.toString()} lots) for pending owner withdrawal ${pendingWithdrawals[0].withdrawalId}.`,
-        expectedGrossCarryUsdcAtomic: market.expectedGrossCarryUsdcAtomic,
-        estimatedCostsUsdcAtomic: market.estimatedRoundTripCostsUsdcAtomic,
-        expectedNetCarryUsdcAtomic: netCarry,
-        evaluatedAtMs: nowMs,
         dataAgeMs,
       };
     }
 
     if (acct.phoenixSignedBaseLots !== 0n) {
       return {
+        ...baseEval,
         action: 'HOLD',
         reasonCode: 'HEDGED_POSITION_HOLD',
         summary: `Holding hedged short (${acct.phoenixSignedBaseLots.toString()} lots); avoiding unnecessary turnover costs.`,
-        expectedGrossCarryUsdcAtomic: market.expectedGrossCarryUsdcAtomic,
-        estimatedCostsUsdcAtomic: market.estimatedRoundTripCostsUsdcAtomic,
-        expectedNetCarryUsdcAtomic: netCarry,
-        evaluatedAtMs: nowMs,
         dataAgeMs,
       };
     }
 
     if (acct.mandateMode !== 'DELEGATED') {
       return {
+        ...baseEval,
         action: 'IDLE',
         reasonCode: `MANDATE_${acct.mandateMode}_REQUIRES_OWNER`,
         summary: `Mandate is ${acct.mandateMode}; keeper stays IDLE until owner switches to DELEGATED or executes manually.`,
-        expectedGrossCarryUsdcAtomic: market.expectedGrossCarryUsdcAtomic,
-        estimatedCostsUsdcAtomic: market.estimatedRoundTripCostsUsdcAtomic,
-        expectedNetCarryUsdcAtomic: netCarry,
-        evaluatedAtMs: nowMs,
         dataAgeMs,
       };
     }
 
     if (acct.custodyUsdcAtomic <= 0n || acct.custodyFakeUsdcAtomic <= 0n) {
       return {
+        ...baseEval,
         action: 'IDLE',
         reasonCode: 'INSUFFICIENT_CUSTODY_CAPITAL',
-        summary: 'Custody PDA has zero paired USDC + fakeUsdc capital deployed; remaining safely IDLE.',
-        expectedGrossCarryUsdcAtomic: market.expectedGrossCarryUsdcAtomic,
-        estimatedCostsUsdcAtomic: market.estimatedRoundTripCostsUsdcAtomic,
-        expectedNetCarryUsdcAtomic: netCarry,
-        evaluatedAtMs: nowMs,
+        summary: 'Custody PDA lacks paired USDC + fakeUsdc balances; remaining safely IDLE.',
+        dataAgeMs,
+      };
+    }
+
+    if (netCarry === null) {
+      return {
+        ...baseEval,
+        action: 'IDLE',
+        reasonCode: 'FUNDING_RATE_UNAVAILABLE_IN_LOCAL_FIXTURE',
+        summary: `Funding carry unavailable in local fixture (round-trip costs est $${(Number(totalCosts) / 1e6).toFixed(4)}); remaining IDLE unless explicit carry scenario clears hurdle.`,
         dataAgeMs,
       };
     }
 
     if (netCarry <= acct.minExpectedCarryHurdleAtomic) {
       return {
+        ...baseEval,
         action: 'IDLE',
         reasonCode: 'NET_CARRY_BELOW_HURDLE',
         summary: `Expected net carry (${netCarry.toString()}) <= hurdle (${acct.minExpectedCarryHurdleAtomic.toString()}); holding cash IDLE instead of trading unprofitably.`,
-        expectedGrossCarryUsdcAtomic: market.expectedGrossCarryUsdcAtomic,
-        estimatedCostsUsdcAtomic: market.estimatedRoundTripCostsUsdcAtomic,
-        expectedNetCarryUsdcAtomic: netCarry,
-        evaluatedAtMs: nowMs,
         dataAgeMs,
       };
     }
 
     return {
+      ...baseEval,
       action: 'ENTER_PAIR',
       reasonCode: 'POSITIVE_NET_CARRY_WITHIN_POLICY',
-      summary: `Expected net carry (${netCarry.toString()}) clears hurdle; authorized to deploy within policy cap.`,
-      expectedGrossCarryUsdcAtomic: market.expectedGrossCarryUsdcAtomic,
-      estimatedCostsUsdcAtomic: market.estimatedRoundTripCostsUsdcAtomic,
-      expectedNetCarryUsdcAtomic: netCarry,
-      evaluatedAtMs: nowMs,
+      summary: `Expected net carry (${netCarry.toString()}) clears actual size-aware costs (${totalCosts.toString()}) & hurdle; authorized within policy cap.`,
       dataAgeMs,
     };
   }
@@ -569,7 +719,10 @@ export class VidaManagedService {
     }
 
     try {
-      const existingByIdem = this.store.loadManagedOperationByIdempotencyKey(params.idempotencyKey);
+      const existingByIdem = this.store.loadManagedOperationByIdempotencyKey(
+        params.ownerAddress,
+        params.idempotencyKey,
+      );
       if (existingByIdem) {
         const acct = this.requireAccount(params.ownerAddress);
         const decision = this.evaluateManagedDecision(acct, params.market, nowMs);
@@ -587,7 +740,7 @@ export class VidaManagedService {
       if (unresolved.length > 0) {
         throw new ManagedDomainError(
           'RECONCILIATION_REQUIRED_BEFORE_NEW_ACTION',
-          `Operation ${unresolved[0].operationId} is ${unresolved[0].status}; must reconcile on-chain nonce/state before new keeper actions`,
+          `Operation ${unresolved[0].operationId} is ${unresolved[0].status}; must independently reconcile tx receipt/expiry before new keeper actions`,
           409,
         );
       }
@@ -626,8 +779,10 @@ export class VidaManagedService {
         accountRevision: acct.accountRevision,
         amountAtomic,
         txSignature: null,
+        lastValidBlockHeight: null,
         status: 'PREPARED',
         preCustodyUsdcAtomic: acct.custodyUsdcAtomic,
+        preCustodyWsolLamports: acct.custodyWsolLamports,
         preCustodyFakeUsdcAtomic: acct.custodyFakeUsdcAtomic,
         prePhoenixBaseLots: acct.phoenixSignedBaseLots,
         prePhoenixCollateralAtomic: acct.phoenixCollateralAtomic,
@@ -651,7 +806,6 @@ export class VidaManagedService {
       const execResult = await params.executor(submittedOp, acct);
       const settledAt = Date.now();
 
-      // Re-read authoritative account inside transaction so concurrent owner pause/revocation is detected before final attribution
       return this.store.runInTransaction(() => {
         const latestAcct = this.requireAccount(params.ownerAddress);
         const currentOp = this.store
@@ -662,6 +816,7 @@ export class VidaManagedService {
           const unknownOp: ManagedOperationRecord = {
             ...(currentOp ?? submittedOp),
             txSignature: execResult.txSignature,
+            lastValidBlockHeight: execResult.lastValidBlockHeight ?? null,
             status: 'UNKNOWN_OUTCOME',
             reason: execResult.note,
             updatedAtMs: settledAt,
@@ -674,6 +829,7 @@ export class VidaManagedService {
           const failedOp: ManagedOperationRecord = {
             ...(currentOp ?? submittedOp),
             txSignature: execResult.txSignature,
+            lastValidBlockHeight: execResult.lastValidBlockHeight ?? null,
             status: 'FAILED_NO_EFFECT',
             reason: execResult.note,
             updatedAtMs: settledAt,
@@ -682,29 +838,45 @@ export class VidaManagedService {
           return { decision, executed: false, operation: failedOp, account: latestAcct };
         }
 
-        if (
-          latestAcct.accountRevision !== preparedOp.accountRevision &&
-          (latestAcct.paused || latestAcct.keeperAddress === SYSTEM_PROGRAM_ID)
-        ) {
-          // On-chain tx actually confirmed concurrently before owner pause landed; reconcile truth accurately!
-        }
-
         const snap = execResult.postChainSnapshot ?? {};
         const confirmedOp: ManagedOperationRecord = {
           ...(currentOp ?? submittedOp),
           txSignature: execResult.txSignature,
+          lastValidBlockHeight: execResult.lastValidBlockHeight ?? null,
           status: 'CONFIRMED',
           reason: execResult.note,
           updatedAtMs: settledAt,
         };
+        const nextWsol = snap.custodyWsolLamports ?? latestAcct.custodyWsolLamports;
+        const wsolMark = priceLamportsInUsdcAtomic(
+          nextWsol,
+          snap.solMarkPriceUsdcPerSol ?? params.market?.solMarkPriceUsdcPerSol ?? null,
+        );
+        const nextPhoenixCollateral = snap.phoenixCollateralAtomic ?? latestAcct.phoenixCollateralAtomic;
+        const nextContributedPerp =
+          latestAcct.contributedPerpCollateralAtomic +
+          (execResult.perpContributedDeltaAtomic ?? 0n) -
+          (execResult.perpWithdrawnDeltaAtomic ?? 0n);
+
         const nextAcct: ManagedAccountRecord = {
           ...latestAcct,
           nextAuthNonce: snap.onChainNextAuthNonce ?? latestAcct.nextAuthNonce + 1n,
           custodyUsdcAtomic: snap.custodyUsdcAtomic ?? latestAcct.custodyUsdcAtomic,
-          custodyWsolLamports: snap.custodyWsolLamports ?? latestAcct.custodyWsolLamports,
+          custodyWsolLamports: nextWsol,
+          custodyWsolMarkValueUsdcAtomic: wsolMark,
           custodyFakeUsdcAtomic: snap.custodyFakeUsdcAtomic ?? latestAcct.custodyFakeUsdcAtomic,
-          phoenixCollateralAtomic: snap.phoenixCollateralAtomic ?? latestAcct.phoenixCollateralAtomic,
+          phoenixCollateralAtomic: nextPhoenixCollateral,
           phoenixSignedBaseLots: snap.phoenixSignedBaseLots ?? latestAcct.phoenixSignedBaseLots,
+          contributedPerpCollateralAtomic: nextContributedPerp,
+          spotCostBasisUsdcAtomic:
+            latestAcct.spotCostBasisUsdcAtomic + (execResult.spotCostDeltaUsdcAtomic ?? 0n),
+          spotRealizedProceedsUsdcAtomic:
+            latestAcct.spotRealizedProceedsUsdcAtomic + (execResult.spotProceedsDeltaUsdcAtomic ?? 0n),
+          feesPaidLamports: latestAcct.feesPaidLamports + (execResult.feesPaidLamports ?? 0n),
+          realizedPerpPnlUsdcAtomic:
+            execResult.perpWithdrawnDeltaAtomic && execResult.perpWithdrawnDeltaAtomic > 0n
+              ? nextPhoenixCollateral - (nextContributedPerp > 0n ? nextContributedPerp : 0n)
+              : latestAcct.realizedPerpPnlUsdcAtomic,
           lastObservedSlot: snap.currentSlot ?? latestAcct.lastObservedSlot,
           updatedAtMs: settledAt,
         };
@@ -714,7 +886,7 @@ export class VidaManagedService {
           eventId: `mev_kconf_${opId}`,
           ownerAddress: nextAcct.ownerAddress,
           kind: 'KEEPER_ACTION_CONFIRMED',
-          summary: `Keeper ${decision.action} confirmed (${execResult.txSignature ?? 'local-sim'})`,
+          summary: `Keeper ${decision.action} confirmed (${execResult.txSignature ?? 'no-sig'})`,
           excludedFromPnl: false,
           metadataJson: JSON.stringify({
             operationId: opId,
@@ -730,42 +902,71 @@ export class VidaManagedService {
     }
   }
 
+  /**
+   * Resolves pending/unknown keeper operations strictly using explicit tx verification
+   * status (`txStatusBySignature`), NEVER assuming failure or confirmation solely from nonces.
+   * Preserves `UNKNOWN_OUTCOME` when status is absent or `NOT_FOUND_BLOCKHASH_ACTIVE`.
+   */
   reconcileInflightOperations(params: {
     ownerAddress: string;
     chainSnapshot: ManagedOnChainSnapshot;
-    confirmedSignatures?: ReadonlySet<string>;
+    txStatusBySignature: ReadonlyMap<string, ManagedTxVerificationStatus>;
     nowMs?: number;
-  }): { account: ManagedAccountRecord; reconciledCount: number } {
+  }): { account: ManagedAccountRecord; reconciledCount: number; stillUnknownCount: number } {
     const nowMs = params.nowMs ?? Date.now();
     return this.store.runInTransaction(() => {
       let acct = this.requireAccount(params.ownerAddress);
       const ops = this.store.loadManagedOperations(params.ownerAddress);
       let reconciledCount = 0;
+      let stillUnknownCount = 0;
 
       for (const op of ops) {
         if (op.status !== 'SUBMITTED' && op.status !== 'UNKNOWN_OUTCOME') {
           continue;
         }
-        const sigConfirmed = op.txSignature ? params.confirmedSignatures?.has(op.txSignature) ?? false : false;
-        const nonceAdvancedOnChain =
-          op.authNonceUsed !== null &&
-          params.chainSnapshot.onChainNextAuthNonce > op.authNonceUsed;
+        const txStatus = op.txSignature ? params.txStatusBySignature.get(op.txSignature) : undefined;
+        if (!txStatus || txStatus === 'NOT_FOUND_BLOCKHASH_ACTIVE') {
+          stillUnknownCount += 1;
+          continue;
+        }
 
-        const nextStatus =
-          sigConfirmed || nonceAdvancedOnChain ? 'CONFIRMED' : 'FAILED_NO_EFFECT';
+        if (txStatus === 'CONFIRMED_SUCCESS') {
+          this.store.saveManagedOperation({
+            ...op,
+            status: 'CONFIRMED',
+            reason: `Independently reconciled confirmed tx ${op.txSignature}`,
+            updatedAtMs: nowMs,
+          });
+          reconciledCount += 1;
+          continue;
+        }
 
-        this.store.saveManagedOperation({
-          ...op,
-          status: nextStatus,
-          reason:
-            nextStatus === 'CONFIRMED'
-              ? `Reconciled confirmed on-chain (nonce ${params.chainSnapshot.onChainNextAuthNonce.toString()})`
-              : 'Reconciled no on-chain effect (nonce unchanged); safe to retry with new intent',
-          updatedAtMs: nowMs,
-        });
-        reconciledCount += 1;
+        // Confirmed on-chain failure OR expired blockhash with unchanged nonce/state
+        if (
+          txStatus === 'CONFIRMED_ERROR' ||
+          (txStatus === 'NOT_FOUND_BLOCKHASH_EXPIRED' &&
+            op.authNonceUsed !== null &&
+            params.chainSnapshot.onChainNextAuthNonce <= op.authNonceUsed &&
+            params.chainSnapshot.phoenixSignedBaseLots === op.prePhoenixBaseLots &&
+            params.chainSnapshot.custodyUsdcAtomic === op.preCustodyUsdcAtomic)
+        ) {
+          this.store.saveManagedOperation({
+            ...op,
+            status: 'FAILED_NO_EFFECT',
+            reason: `Independently verified ${txStatus} with no economic effect; safe for fresh intent`,
+            updatedAtMs: nowMs,
+          });
+          reconciledCount += 1;
+        } else {
+          // Diverged state or nonce despite expired hash -> remain UNKNOWN until operator/tx lookup clarifies
+          stillUnknownCount += 1;
+        }
       }
 
+      const wsolMark = priceLamportsInUsdcAtomic(
+        params.chainSnapshot.custodyWsolLamports,
+        params.chainSnapshot.solMarkPriceUsdcPerSol ?? null,
+      );
       acct = {
         ...acct,
         paused: params.chainSnapshot.paused,
@@ -776,6 +977,7 @@ export class VidaManagedService {
         nextAuthNonce: params.chainSnapshot.onChainNextAuthNonce,
         custodyUsdcAtomic: params.chainSnapshot.custodyUsdcAtomic,
         custodyWsolLamports: params.chainSnapshot.custodyWsolLamports,
+        custodyWsolMarkValueUsdcAtomic: wsolMark,
         custodyFakeUsdcAtomic: params.chainSnapshot.custodyFakeUsdcAtomic,
         phoenixCollateralAtomic: params.chainSnapshot.phoenixCollateralAtomic,
         phoenixSignedBaseLots: params.chainSnapshot.phoenixSignedBaseLots,
@@ -794,13 +996,13 @@ export class VidaManagedService {
           eventId: `mev_rec_${nowMs}_${randomUUID().slice(0, 6)}`,
           ownerAddress: acct.ownerAddress,
           kind: 'RECONCILIATION_RECOVERY',
-          summary: `Reconciled ${reconciledCount} in-flight keeper operation(s); synced nonce=${acct.nextAuthNonce.toString()}`,
+          summary: `Reconciled ${reconciledCount} operation(s), ${stillUnknownCount} still unknown; synced nonce=${acct.nextAuthNonce.toString()}`,
           excludedFromPnl: true,
-          metadataJson: JSON.stringify({ reconciledCount, nonce: acct.nextAuthNonce.toString() }),
+          metadataJson: JSON.stringify({ reconciledCount, stillUnknownCount, nonce: acct.nextAuthNonce.toString() }),
           createdAtMs: nowMs,
         });
       }
-      return { account: acct, reconciledCount };
+      return { account: acct, reconciledCount, stillUnknownCount };
     });
   }
 
@@ -808,17 +1010,53 @@ export class VidaManagedService {
     ownerAddress: string;
     destinationAta: string;
     assetScope?: 'FULL' | 'USDC_ONLY' | 'FAKE_USDC_ONLY';
+    requestedUsdcAtomic?: bigint;
+    requestedFakeUsdcAtomic?: bigint;
     cooldownReadySlot?: bigint | null;
     nowMs?: number;
   }): ManagedWithdrawalRequest {
     const nowMs = params.nowMs ?? Date.now();
     return this.store.runInTransaction(() => {
       const acct = this.requireAccount(params.ownerAddress);
+      const existingWithdrawals = this.store.loadManagedWithdrawals(params.ownerAddress);
+      const reservedUsdc = existingWithdrawals
+        .filter((w) => w.stage !== 'FAILED' && w.stage !== 'CONFIRMED_PAID')
+        .reduce((acc, w) => acc + (w.requestedUsdcAtomic - w.paidUsdcAtomic), 0n);
+      const reservedFakeUsdc = existingWithdrawals
+        .filter((w) => w.stage !== 'FAILED' && w.stage !== 'CONFIRMED_PAID')
+        .reduce((acc, w) => acc + (w.requestedFakeUsdcAtomic - w.paidFakeUsdcAtomic), 0n);
+
+      const availableUsdc =
+        acct.custodyUsdcAtomic > reservedUsdc ? acct.custodyUsdcAtomic - reservedUsdc : 0n;
+      const totalFake = acct.custodyFakeUsdcAtomic + acct.phoenixCollateralAtomic;
+      const availableFakeUsdc =
+        totalFake > reservedFakeUsdc ? totalFake - reservedFakeUsdc : 0n;
+
       const scope = params.assetScope ?? 'FULL';
+      const reqUsdc =
+        scope === 'FAKE_USDC_ONLY' ? 0n : (params.requestedUsdcAtomic ?? availableUsdc);
+      const reqFake =
+        scope === 'USDC_ONLY' ? 0n : (params.requestedFakeUsdcAtomic ?? availableFakeUsdc);
+
+      if (reqUsdc > availableUsdc || reqFake > availableFakeUsdc) {
+        throw new ManagedDomainError(
+          'EXCEEDS_REMAINING_WITHDRAWAL_ENTITLEMENT',
+          `Requested (${reqUsdc.toString()} USDC, ${reqFake.toString()} fakeUsdc) exceeds unreserved balances (${availableUsdc.toString()}, ${availableFakeUsdc.toString()})`,
+          409,
+        );
+      }
+      if (reqUsdc === 0n && reqFake === 0n) {
+        throw new ManagedDomainError(
+          'NO_UNRESERVED_WITHDRAWAL_BALANCE',
+          'No unreserved USDC or fakeUsdc balance available to reserve for withdrawal',
+          409,
+        );
+      }
+
       const needsUnwind = acct.phoenixSignedBaseLots !== 0n || acct.custodyWsolLamports > 0n;
       const stage = needsUnwind
         ? 'UNWINDING_POSITIONS'
-        : acct.phoenixCollateralAtomic > 0n
+        : acct.phoenixCollateralAtomic > 0n && reqFake > acct.custodyFakeUsdcAtomic
           ? 'COOLDOWN_WAIT'
           : 'AVAILABLE_IN_CUSTODY';
 
@@ -826,11 +1064,8 @@ export class VidaManagedService {
         withdrawalId: `mwd_${nowMs}_${randomUUID().slice(0, 8)}`,
         ownerAddress: acct.ownerAddress,
         assetScope: scope,
-        requestedUsdcAtomic: scope === 'FAKE_USDC_ONLY' ? 0n : acct.custodyUsdcAtomic,
-        requestedFakeUsdcAtomic:
-          scope === 'USDC_ONLY'
-            ? 0n
-            : acct.custodyFakeUsdcAtomic + acct.phoenixCollateralAtomic,
+        requestedUsdcAtomic: reqUsdc,
+        requestedFakeUsdcAtomic: reqFake,
         paidUsdcAtomic: 0n,
         paidFakeUsdcAtomic: 0n,
         stage,
@@ -845,8 +1080,8 @@ export class VidaManagedService {
           stage === 'UNWINDING_POSITIONS'
             ? 'Open perp/spot legs must unwind cleanly before Phoenix collateral release'
             : stage === 'COOLDOWN_WAIT'
-              ? 'Waiting for Phoenix 150-slot withdrawal cooldown before moving collateral to Custody PDA'
-              : 'Assets sit inside owner-only Custody PDA awaiting owner-signed OwnerWithdrawSpl',
+              ? 'Waiting for Phoenix 150-slot cooldown before moving collateral to Custody PDA'
+              : 'Assets held in Custody PDA awaiting signed OwnerWithdrawSpl payout',
         createdAtMs: nowMs,
         updatedAtMs: nowMs,
       };
@@ -855,7 +1090,7 @@ export class VidaManagedService {
         eventId: `mev_wdr_${req.withdrawalId}`,
         ownerAddress: acct.ownerAddress,
         kind: 'WITHDRAWAL_STAGE_CHANGED',
-        summary: `Withdrawal ${req.withdrawalId} created in stage ${req.stage}`,
+        summary: `Reserved withdrawal ${req.withdrawalId} (${reqUsdc.toString()} USDC, ${reqFake.toString()} fakeUsdc) -> ${req.stage}`,
         excludedFromPnl: true,
         metadataJson: JSON.stringify({ withdrawalId: req.withdrawalId, stage: req.stage }),
         createdAtMs: nowMs,
@@ -878,6 +1113,8 @@ export class VidaManagedService {
     ownerPayoutSignature?: string;
     paidUsdcAtomic?: bigint;
     paidFakeUsdcAtomic?: bigint;
+    feeLamports?: bigint;
+    postChainSnapshot?: Partial<ManagedOnChainSnapshot>;
     nowMs?: number;
   }): ManagedWithdrawalRequest {
     const nowMs = params.nowMs ?? Date.now();
@@ -928,7 +1165,7 @@ export class VidaManagedService {
         const next: ManagedWithdrawalRequest = {
           ...req,
           stage: 'AVAILABLE_IN_CUSTODY',
-          statusReason: 'Phoenix collateral transferred to Custody PDA; requires owner OwnerWithdrawSpl signature',
+          statusReason: 'Phoenix collateral inside Custody PDA; requires owner-signed OwnerWithdrawSpl',
           updatedAtMs: nowMs,
         };
         this.store.saveManagedWithdrawal(next);
@@ -951,10 +1188,13 @@ export class VidaManagedService {
             409,
           );
         }
+        if (!params.ownerPayoutSignature) {
+          throw new ManagedDomainError('MISSING_PAYOUT_SIGNATURE', 'Signed payout transaction signature required', 400);
+        }
         const next: ManagedWithdrawalRequest = {
           ...req,
           stage: 'OWNER_SUBMITTED',
-          ownerPayoutSignature: params.ownerPayoutSignature ?? req.ownerPayoutSignature,
+          ownerPayoutSignature: params.ownerPayoutSignature,
           statusReason: 'OwnerWithdrawSpl transaction submitted to Solana; awaiting confirmation',
           updatedAtMs: nowMs,
         };
@@ -962,7 +1202,6 @@ export class VidaManagedService {
         return next;
       }
 
-      // CONFIRMED_PAID
       if (req.stage !== 'OWNER_SUBMITTED' && req.stage !== 'AVAILABLE_IN_CUSTODY') {
         throw new ManagedDomainError(
           'WITHDRAWAL_INVALID_STAGE_FOR_CONFIRM',
@@ -970,16 +1209,18 @@ export class VidaManagedService {
           409,
         );
       }
-      if (!params.ownerPayoutSignature && !req.ownerPayoutSignature) {
+      const sig = params.ownerPayoutSignature ?? req.ownerPayoutSignature;
+      if (!sig || sig.trim().length < 8) {
         throw new ManagedDomainError(
           'MISSING_PAYOUT_RECEIPT',
-          'CONFIRMED_PAID requires a verified OwnerWithdrawSpl transaction signature',
+          'CONFIRMED_PAID requires a verified OwnerWithdrawSpl transaction receipt signature',
           400,
         );
       }
-      const sig = params.ownerPayoutSignature ?? req.ownerPayoutSignature!;
+
       const paidUsdc = params.paidUsdcAtomic ?? req.requestedUsdcAtomic;
       const paidFakeUsdc = params.paidFakeUsdcAtomic ?? req.requestedFakeUsdcAtomic;
+      const snap = params.postChainSnapshot;
 
       const confirmed: ManagedWithdrawalRequest = {
         ...req,
@@ -987,16 +1228,21 @@ export class VidaManagedService {
         ownerPayoutSignature: sig,
         paidUsdcAtomic: paidUsdc,
         paidFakeUsdcAtomic: paidFakeUsdc,
-        statusReason: `Confirmed owner payout tx ${sig}`,
+        statusReason: `Verified confirmed owner payout receipt ${sig}`,
         updatedAtMs: nowMs,
       };
       const updatedAcct: ManagedAccountRecord = {
         ...acct,
         withdrawnToOwnerUsdcAtomic: acct.withdrawnToOwnerUsdcAtomic + paidUsdc,
         withdrawnToOwnerFakeUsdcAtomic: acct.withdrawnToOwnerFakeUsdcAtomic + paidFakeUsdc,
-        custodyUsdcAtomic: acct.custodyUsdcAtomic >= paidUsdc ? acct.custodyUsdcAtomic - paidUsdc : 0n,
+        custodyUsdcAtomic:
+          snap?.custodyUsdcAtomic ??
+          (acct.custodyUsdcAtomic >= paidUsdc ? acct.custodyUsdcAtomic - paidUsdc : 0n),
         custodyFakeUsdcAtomic:
-          acct.custodyFakeUsdcAtomic >= paidFakeUsdc ? acct.custodyFakeUsdcAtomic - paidFakeUsdc : 0n,
+          snap?.custodyFakeUsdcAtomic ??
+          (acct.custodyFakeUsdcAtomic >= paidFakeUsdc ? acct.custodyFakeUsdcAtomic - paidFakeUsdc : 0n),
+        feesPaidLamports: acct.feesPaidLamports + (params.feeLamports ?? 0n),
+        lastObservedSlot: snap?.currentSlot ?? acct.lastObservedSlot,
         updatedAtMs: nowMs,
       };
       this.store.saveManagedWithdrawal(confirmed);
@@ -1005,7 +1251,7 @@ export class VidaManagedService {
         eventId: `mev_wdp_${req.withdrawalId}`,
         ownerAddress: acct.ownerAddress,
         kind: 'WITHDRAWAL_STAGE_CHANGED',
-        summary: `Withdrawal ${req.withdrawalId} CONFIRMED_PAID (${sig}); excluded from Net PnL`,
+        summary: `Withdrawal ${req.withdrawalId} CONFIRMED_PAID (receipt ${sig}; excluded from Net PnL)`,
         excludedFromPnl: true,
         metadataJson: JSON.stringify({ withdrawalId: req.withdrawalId, signature: sig }),
         createdAtMs: nowMs,
@@ -1014,12 +1260,24 @@ export class VidaManagedService {
     });
   }
 
-  computeNetPerformance(acct: ManagedAccountRecord): ManagedNetPerformanceSummary {
+  computeNetPerformance(
+    acct: ManagedAccountRecord,
+    liveMarkUsdPerSol?: number | null,
+  ): ManagedNetPerformanceSummary {
+    const spotMarkVal =
+      liveMarkUsdPerSol !== undefined
+        ? priceLamportsInUsdcAtomic(acct.custodyWsolLamports, liveMarkUsdPerSol)
+        : acct.custodyWsolMarkValueUsdcAtomic;
     const endingAssets =
-      acct.custodyUsdcAtomic + acct.custodyFakeUsdcAtomic + acct.phoenixCollateralAtomic;
+      acct.custodyUsdcAtomic +
+      spotMarkVal +
+      acct.custodyFakeUsdcAtomic +
+      acct.phoenixCollateralAtomic;
     const totalContributions = acct.ownerDepositedUsdcAtomic + acct.ownerDepositedFakeUsdcAtomic;
     const totalWithdrawals = acct.withdrawnToOwnerUsdcAtomic + acct.withdrawnToOwnerFakeUsdcAtomic;
-    // Capital-flow-adjusted Net PnL explicitly subtracts unattributed external collateral delta too
+    const feeCostUsd = priceLamportsInUsdcAtomic(acct.feesPaidLamports, liveMarkUsdPerSol);
+    const spotNetPnlUsdcAtomic =
+      acct.spotRealizedProceedsUsdcAtomic + spotMarkVal - acct.spotCostBasisUsdcAtomic;
     const realizedNetPnlUsdcAtomic =
       endingAssets - totalContributions + totalWithdrawals - acct.externalCollateralDeltaAtomic;
 
@@ -1030,8 +1288,17 @@ export class VidaManagedService {
       withdrawnToOwnerFakeUsdcAtomic: acct.withdrawnToOwnerFakeUsdcAtomic,
       externalCollateralExcludedAtomic: acct.externalCollateralDeltaAtomic,
       currentCustodyUsdcAtomic: acct.custodyUsdcAtomic,
+      currentCustodyWsolLamports: acct.custodyWsolLamports,
+      currentCustodyWsolMarkValueUsdcAtomic: spotMarkVal,
       currentCustodyFakeUsdcAtomic: acct.custodyFakeUsdcAtomic,
       currentPhoenixCollateralAtomic: acct.phoenixCollateralAtomic,
+      spotCostBasisUsdcAtomic: acct.spotCostBasisUsdcAtomic,
+      spotRealizedProceedsUsdcAtomic: acct.spotRealizedProceedsUsdcAtomic,
+      spotNetPnlUsdcAtomic,
+      realizedPerpPnlUsdcAtomic: acct.realizedPerpPnlUsdcAtomic,
+      settledFundingUsdcAtomic: acct.settledFundingUsdcAtomic,
+      feesPaidLamports: acct.feesPaidLamports,
+      feeCostEstimatedUsdcAtomic: feeCostUsd,
       realizedNetPnlUsdcAtomic,
       fundingStatus: acct.fundingStatus,
     };
@@ -1058,7 +1325,9 @@ export class VidaManagedService {
     return {
       trustModel,
       account: acct,
-      performance: acct ? this.computeNetPerformance(acct) : null,
+      performance: acct
+        ? this.computeNetPerformance(acct, market?.solMarkPriceUsdcPerSol ?? null)
+        : null,
       evaluation: acct ? this.evaluateManagedDecision(acct, market) : null,
       operations: this.store.loadManagedOperations(ownerAddress),
       withdrawals: this.store.loadManagedWithdrawals(ownerAddress),

@@ -504,6 +504,32 @@ test('P4.1 — Direct SBF program verification: owner custody, bounded keeper de
   ]);
   assert.equal(decodeTrader((await transport.getAccountBytes(pdasA.traderPda))!).state.quoteLotCollateral, 15_000_000n);
 
+  // ADVERSE A15: Cumulative keeper collateral cap (>1 tx sum = 15 + 10 = 25 > 20 cap) -> 6010 AmountLimitExceeded
+  await assertCustomProgramError(
+    () =>
+      transport.sendAndConfirm(payer, [
+        attachSigners(
+          buildExecutePhoenixDepositIx({
+            programId,
+            actor: keeper.address,
+            accountConfigPda: pdasA.accountConfigPda,
+            custodyPda: pdasA.custodyPda,
+            custodyFakeUsdcAta: custFakeAta,
+            custodyCanonicalAta: custCanonAta,
+            traderAccount: pdasA.traderPda,
+            phoenixEnv,
+            amount: 10_000_000n,
+            authNonce: 2n,
+            policyVersion: 1,
+            accountRevision: 1,
+          }),
+          signerMap,
+        ),
+      ]),
+    6010,
+    'A15 cumulative keeper perp collateral cap',
+  );
+
   // ADVERSE A7: Replayed authorization (re-use nonce 1) -> 6009 ReplayedAuthorization
   await assertCustomProgramError(
     () =>
@@ -559,6 +585,7 @@ test('P4.1 — Direct SBF program verification: owner custody, bounded keeper de
               custodyPda: pdasA.custodyPda,
               custodySourceAta: custUsdcAta,
               custodyDestAta: custWsolAta,
+              perpAssetMap: phoenixEnv.perpAssetMap,
               inputAmount: 5_000_000n,
               minOutAmount: 1n,
               expectedInputMint: address(MAINNET_USDC_MINT),
@@ -593,6 +620,7 @@ test('P4.1 — Direct SBF program verification: owner custody, bounded keeper de
               custodyPda: pdasA.custodyPda,
               custodySourceAta: custUsdcAta,
               custodyDestAta: custWsolAta,
+              perpAssetMap: phoenixEnv.perpAssetMap,
               inputAmount: 5_000_000n,
               minOutAmount: 999_000_000_000n,
               expectedInputMint: address(MAINNET_USDC_MINT),
@@ -612,6 +640,40 @@ test('P4.1 — Direct SBF program verification: owner custody, bounded keeper de
     'A10 min_out violation on JupiterSwap',
   );
 
+  // ADVERSE A13 (Jupiter owner-policy floor): Rogue keeper passing minOutAmount=1n rejected via PerpAssetMap mark price -> 6013 MinOutputViolation
+  await assertCustomProgramError(
+    () =>
+      transport.sendAndConfirm(
+        payer,
+        [
+          attachSigners(
+            buildExecuteJupiterSwapIx({
+              programId,
+              actor: keeper.address,
+              accountConfigPda: pdasA.accountConfigPda,
+              custodyPda: pdasA.custodyPda,
+              custodySourceAta: custUsdcAta,
+              custodyDestAta: custWsolAta,
+              perpAssetMap: phoenixEnv.perpAssetMap,
+              inputAmount: 5_000_000n,
+              minOutAmount: 1n,
+              expectedInputMint: address(MAINNET_USDC_MINT),
+              expectedOutputMint: address(WSOL_MINT),
+              authNonce: 2n,
+              policyVersion: 1,
+              accountRevision: 1,
+              swapIxData: jupSwapData,
+              swapAccounts: jupJson.swapInstruction.accounts,
+            }),
+            signerMap,
+          ),
+        ],
+        jupAlts,
+      ),
+    6013,
+    'A13 owner-policy min_out floor on JupiterSwap',
+  );
+
   // Positive Delegated Keeper Action 2: ExecuteJupiterSwap (5 USDC -> WSOL, nonce 2 -> 3)
   const minOutSafe = (expectedOut * 9000n) / 10_000n;
   await transport.sendAndConfirm(
@@ -625,6 +687,7 @@ test('P4.1 — Direct SBF program verification: owner custody, bounded keeper de
           custodyPda: pdasA.custodyPda,
           custodySourceAta: custUsdcAta,
           custodyDestAta: custWsolAta,
+          perpAssetMap: phoenixEnv.perpAssetMap,
           inputAmount: 5_000_000n,
           minOutAmount: minOutSafe,
           expectedInputMint: address(MAINNET_USDC_MINT),
@@ -702,6 +765,64 @@ test('P4.1 — Direct SBF program verification: owner custody, bounded keeper de
       ]),
     6010,
     'A8 amount-limit exceeded on PhoenixOrder',
+  );
+
+  // ADVERSE A12 (spoofed reference price): Rogue keeper passes expectedRefTicks=100_000 with priceInTicks=100_000 -> rejected against on-chain PerpAssetMap -> 6012
+  await assertCustomProgramError(
+    () =>
+      transport.sendAndConfirm(payer, [
+        attachSigners(
+          buildExecutePhoenixOrderIx({
+            programId,
+            actor: keeper.address,
+            accountConfigPda: pdasA.accountConfigPda,
+            custodyPda: pdasA.custodyPda,
+            traderAccount: pdasA.traderPda,
+            phoenixEnv,
+            side: 'SHORT',
+            numBaseLots: 3n,
+            priceInTicks: 100_000n,
+            reduceOnly: false,
+            expectedRefTicks: 100_000n,
+            requestedSlippageBps: 150,
+            authNonce: 3n,
+            policyVersion: 1,
+            accountRevision: 1,
+          }),
+          signerMap,
+        ),
+      ]),
+    6012,
+    'A12 spoofed expected_ref_ticks rejected by on-chain PerpAssetMap mark',
+  );
+
+  // ADVERSE A14 (restricted keeper action): Keeper attempting non-reduceOnly LONG perp rejected -> 6004 UnauthorizedActor
+  await assertCustomProgramError(
+    () =>
+      transport.sendAndConfirm(payer, [
+        attachSigners(
+          buildExecutePhoenixOrderIx({
+            programId,
+            actor: keeper.address,
+            accountConfigPda: pdasA.accountConfigPda,
+            custodyPda: pdasA.custodyPda,
+            traderAccount: pdasA.traderPda,
+            phoenixEnv,
+            side: 'LONG',
+            numBaseLots: 3n,
+            priceInTicks: 151_000n,
+            reduceOnly: false,
+            expectedRefTicks: 150_000n,
+            requestedSlippageBps: 150,
+            authNonce: 3n,
+            policyVersion: 1,
+            accountRevision: 1,
+          }),
+          signerMap,
+        ),
+      ]),
+    6004,
+    'A14 unhedged keeper LONG perp rejected',
   );
 
   // Positive Delegated Keeper Action 3: Phoenix SHORT 3 lots (nonce 3 -> 4)
@@ -823,6 +944,7 @@ test('P4.1 — Direct SBF program verification: owner custody, bounded keeper de
           custodyPda: pdasA.custodyPda,
           custodySourceAta: custWsolAta,
           custodyDestAta: custUsdcAta,
+          perpAssetMap: phoenixEnv.perpAssetMap,
           inputAmount: custWsolAfterSwap,
           minOutAmount: (BigInt(exitJup.outAmount) * 9000n) / 10_000n,
           expectedInputMint: address(WSOL_MINT),

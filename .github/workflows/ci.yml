@@ -31,3 +31,18 @@ jobs:
 
       - name: Build Next.js Trade application
         run: npm run build
+
+  rust-program-check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (1.100.1)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Run Rust unit tests for vida_managed
+        run: cargo test --locked -p vida_managed

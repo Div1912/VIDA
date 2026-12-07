@@ -34,6 +34,7 @@ import type {
   ManagedEventRecord,
   ManagedKeeperLease,
   ManagedOperationRecord,
+  ManagedPreparedTxBinding,
   ManagedWithdrawalRequest,
 } from '../managed/vida-managed-types.js';
 
@@ -179,10 +180,18 @@ export class VidaSqliteStore {
 
       CREATE TABLE IF NOT EXISTS managed_operations (
         operation_id TEXT PRIMARY KEY,
-        idempotency_key TEXT NOT NULL UNIQUE,
+        idempotency_key TEXT NOT NULL,
         owner_address TEXT NOT NULL,
         payload_json TEXT NOT NULL,
-        updated_at_ms INTEGER NOT NULL
+        updated_at_ms INTEGER NOT NULL,
+        UNIQUE(owner_address, idempotency_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS managed_prepared_txs (
+        tx_id TEXT PRIMARY KEY,
+        owner_address TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS managed_withdrawals (
@@ -655,11 +664,29 @@ export class VidaSqliteStore {
     return rows.map((r) => jsonParseBigInt<ManagedOperationRecord>(r.payload_json));
   }
 
-  loadManagedOperationByIdempotencyKey(idempotencyKey: string): ManagedOperationRecord | undefined {
+  loadManagedOperationByIdempotencyKey(
+    ownerAddress: string,
+    idempotencyKey: string,
+  ): ManagedOperationRecord | undefined {
     const row = this.db
-      .prepare('SELECT payload_json FROM managed_operations WHERE idempotency_key = ?')
-      .get(idempotencyKey) as { payload_json: string } | undefined;
+      .prepare('SELECT payload_json FROM managed_operations WHERE owner_address = ? AND idempotency_key = ?')
+      .get(ownerAddress, idempotencyKey) as { payload_json: string } | undefined;
     return row ? jsonParseBigInt<ManagedOperationRecord>(row.payload_json) : undefined;
+  }
+
+  saveManagedPreparedTx(binding: ManagedPreparedTxBinding): void {
+    this.db
+      .prepare(
+        'INSERT INTO managed_prepared_txs (tx_id, owner_address, payload_json, created_at_ms) VALUES (?, ?, ?, ?) ON CONFLICT(tx_id) DO UPDATE SET payload_json = excluded.payload_json',
+      )
+      .run(binding.txId, binding.ownerAddress, jsonStringifyBigInt(binding), binding.createdAtMs);
+  }
+
+  loadManagedPreparedTx(txId: string): ManagedPreparedTxBinding | undefined {
+    const row = this.db
+      .prepare('SELECT payload_json FROM managed_prepared_txs WHERE tx_id = ?')
+      .get(txId) as { payload_json: string } | undefined;
+    return row ? jsonParseBigInt<ManagedPreparedTxBinding>(row.payload_json) : undefined;
   }
 
   saveManagedWithdrawal(req: ManagedWithdrawalRequest): void {

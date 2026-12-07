@@ -16,13 +16,92 @@ use solana_program::{
 use crate::{
     constants::{
         EMBER_DISC_DEPOSIT, EMBER_DISC_WITHDRAW, EMBER_PROGRAM_ID, JUPITER_V6_PROGRAM_ID,
-        PHOENIX_DISC_DEPOSIT_FUNDS, PHOENIX_DISC_PLACE_MARKET_ORDER, PHOENIX_DISC_WITHDRAW_FUNDS,
-        PHOENIX_ETERNAL_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID,
+        PERP_ASSET_MAP_DISCRIMINATOR, PHOENIX_DISC_DEPOSIT_FUNDS, PHOENIX_DISC_PLACE_MARKET_ORDER,
+        PHOENIX_DISC_WITHDRAW_FUNDS, PHOENIX_ETERNAL_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID,
     },
     error::VidaError,
     instruction::VidaInstruction,
     state::{AccountConfig, ACCOUNT_DISCRIMINATOR, MAX_ALLOWED_SLIPPAGE_BPS},
 };
+
+/// Reads the canonical SOL/perp mark price in ticks directly from the Phoenix
+/// `PerpAssetMap` account (`slotsUsed @ 24`, entry stride `1584 @ 48`,
+/// `markPrice.price.ticks @ base+40`, `staticMarketParams.marketAccount @ base+920`).
+pub fn read_trusted_perp_mark_ticks(
+    perp_asset_map_info: &AccountInfo,
+    expected_market: &Pubkey,
+) -> Result<u64, ProgramError> {
+    if *perp_asset_map_info.owner != PHOENIX_ETERNAL_PROGRAM_ID {
+        return Err(VidaError::InvalidVenueMarketOrTrader.into());
+    }
+    let data = perp_asset_map_info.try_borrow_data()?;
+    if data.len() < 48 + 1584 || data[0..8] != PERP_ASSET_MAP_DISCRIMINATOR {
+        return Err(VidaError::InvalidVenueMarketOrTrader.into());
+    }
+    let slots_used = u32::from_le_bytes(
+        data[24..28]
+            .try_into()
+            .map_err(|_| ProgramError::from(VidaError::InvalidVenueMarketOrTrader))?,
+    ) as usize;
+    let entry_stride = 1584usize;
+    let max_entries = (data.len() - 48) / entry_stride;
+    let count = slots_used.min(max_entries).min(64);
+    for i in 0..count {
+        let base = 48 + i * entry_stride;
+        // ASSET_MAP_VARIANT_PERP == 0 at final byte of 1568-byte value (base + 16 + 1567)
+        if data[base + 1583] != 0 {
+            continue;
+        }
+        let mkt = Pubkey::new_from_array(
+            data[base + 920..base + 952]
+                .try_into()
+                .map_err(|_| ProgramError::from(VidaError::InvalidVenueMarketOrTrader))?,
+        );
+        if mkt == *expected_market {
+            let mark_ticks = u64::from_le_bytes(
+                data[base + 40..base + 48]
+                    .try_into()
+                    .map_err(|_| ProgramError::from(VidaError::InvalidVenueMarketOrTrader))?,
+            );
+            if mark_ticks == 0 {
+                return Err(VidaError::PriceBoundViolation.into());
+            }
+            return Ok(mark_ticks);
+        }
+    }
+    Err(VidaError::InvalidVenueMarketOrTrader.into())
+}
+
+/// Computes owner-policy minimum swap output floor from the on-chain Phoenix mark price
+/// (ticks = $0.001/SOL) and AccountConfig `max_slippage_bps`:
+/// - USDC (1e6) -> WSOL (1e9): fair_lamports = input_usdc * 1_000_000 / mark_ticks
+/// - WSOL (1e9) -> USDC (1e6): fair_usdc     = input_lamports * mark_ticks / 1_000_000
+pub fn compute_owner_policy_swap_min_out(
+    input_amount: u64,
+    mark_ticks: u64,
+    max_slippage_bps: u16,
+    usdc_to_wsol: bool,
+) -> Result<u64, ProgramError> {
+    if mark_ticks == 0 || max_slippage_bps > MAX_ALLOWED_SLIPPAGE_BPS {
+        return Err(VidaError::PriceBoundViolation.into());
+    }
+    let fair_out: u128 = if usdc_to_wsol {
+        (input_amount as u128)
+            .checked_mul(1_000_000u128)
+            .ok_or(VidaError::ArithmeticOverflow)?
+            / (mark_ticks as u128)
+    } else {
+        (input_amount as u128)
+            .checked_mul(mark_ticks as u128)
+            .ok_or(VidaError::ArithmeticOverflow)?
+            / 1_000_000u128
+    };
+    let min_out = fair_out
+        .checked_mul(10_000u128 - max_slippage_bps as u128)
+        .ok_or(VidaError::ArithmeticOverflow)?
+        / 10_000u128;
+    u64::try_from(min_out.max(1)).map_err(|_| ProgramError::from(VidaError::ArithmeticOverflow))
+}
 
 pub fn parse_spl_token_account(
     acc: &AccountInfo,
@@ -304,6 +383,9 @@ pub fn process_instruction(
                 custody_trader_account,
                 owner_deposited_usdc: 0,
                 owner_deposited_fake_usdc: 0,
+                keeper_deployed_spot_usdc: 0,
+                keeper_deployed_perp_collateral: 0,
+                keeper_open_short_quote_notional: 0,
             };
             let mut dst = config_info.try_borrow_mut_data()?;
             config.pack_into(&mut dst)?;
@@ -564,8 +646,18 @@ pub fn process_instruction(
                 account_revision,
                 auth_nonce,
             )?;
+            let is_owner = *actor.key == config.owner;
             if amount == 0 || amount > config.max_notional_quote_atomic {
                 return Err(VidaError::AmountLimitExceeded.into());
+            }
+            if !is_owner {
+                config.keeper_deployed_perp_collateral = config
+                    .keeper_deployed_perp_collateral
+                    .checked_add(amount)
+                    .ok_or(VidaError::ArithmeticOverflow)?;
+                if config.keeper_deployed_perp_collateral > config.max_notional_quote_atomic {
+                    return Err(VidaError::AmountLimitExceeded.into());
+                }
             }
             if *custody_info.key != config.custody_pda {
                 return Err(VidaError::InvalidSeeds.into());
@@ -590,15 +682,20 @@ pub fn process_instruction(
                 return Err(VidaError::InvalidAssetMint.into());
             }
             if *ember_accounts[0].key != config.custody_pda
+                || *ember_accounts[2].key != config.allowed_perp_collateral_mint
+                || *ember_accounts[3].key != config.allowed_perp_canonical_mint
                 || *ember_accounts[4].key != *cust_fake_ata.key
                 || *ember_accounts[5].key != *cust_canon_ata.key
+                || *ember_accounts[7].key != SPL_TOKEN_PROGRAM_ID
             {
                 return Err(VidaError::InvalidTokenAccountOwner.into());
             }
-            if phoenix_accounts.len() < 7
+            if phoenix_accounts.len() < 8
+                || *phoenix_accounts[0].key != PHOENIX_ETERNAL_PROGRAM_ID
                 || *phoenix_accounts[3].key != config.custody_pda
                 || *phoenix_accounts[4].key != *cust_canon_ata.key
                 || *phoenix_accounts[5].key != config.custody_trader_account
+                || *phoenix_accounts[7].key != SPL_TOKEN_PROGRAM_ID
             {
                 return Err(VidaError::InvalidVenueMarketOrTrader.into());
             }
@@ -685,14 +782,7 @@ pub fn process_instruction(
                 account_revision,
                 auth_nonce,
             )?;
-            validate_perp_order_bounds(
-                &config,
-                side,
-                num_base_lots,
-                price_in_ticks,
-                expected_ref_ticks,
-                requested_slippage_bps,
-            )?;
+            let is_owner = *actor.key == config.owner;
             if *custody_info.key != config.custody_pda {
                 return Err(VidaError::InvalidSeeds.into());
             }
@@ -705,16 +795,55 @@ pub fn process_instruction(
                 return Err(VidaError::InvalidVenueMarketOrTrader.into());
             }
             if phoenix_accounts.len() < 9
+                || *phoenix_accounts[0].key != PHOENIX_ETERNAL_PROGRAM_ID
                 || *phoenix_accounts[3].key != config.custody_pda
                 || *phoenix_accounts[4].key != config.custody_trader_account
+                || *phoenix_accounts[phoenix_accounts.len() - 2].key != config.allowed_perp_market
             {
                 return Err(VidaError::InvalidVenueMarketOrTrader.into());
             }
-            if !phoenix_accounts
-                .iter()
-                .any(|a| *a.key == config.allowed_perp_market)
-            {
-                return Err(VidaError::InvalidVenueMarketOrTrader.into());
+            // Keeper is strictly restricted to basis-carry actions: open SHORT (1, false) or close LONG (0, true)
+            if !is_owner && !((side == 1 && !reduce_only) || (side == 0 && reduce_only)) {
+                return Err(VidaError::UnauthorizedActor.into());
+            }
+
+            // Use trusted on-chain mark price from Phoenix PerpAssetMap (phoenix_accounts[5]), not caller input alone
+            let onchain_mark_ticks =
+                read_trusted_perp_mark_ticks(&phoenix_accounts[5], &config.allowed_perp_market)?;
+            let ref_ticks = if is_owner {
+                expected_ref_ticks
+            } else {
+                onchain_mark_ticks
+            };
+            validate_perp_order_bounds(
+                &config,
+                side,
+                num_base_lots,
+                price_in_ticks,
+                ref_ticks,
+                requested_slippage_bps,
+            )?;
+            if !is_owner {
+                let order_quote_notional = u64::try_from(
+                    (num_base_lots as u128)
+                        .checked_mul(price_in_ticks as u128)
+                        .and_then(|v| v.checked_mul(10))
+                        .ok_or(VidaError::ArithmeticOverflow)?,
+                )
+                .map_err(|_| ProgramError::from(VidaError::ArithmeticOverflow))?;
+                if side == 1 && !reduce_only {
+                    config.keeper_open_short_quote_notional = config
+                        .keeper_open_short_quote_notional
+                        .checked_add(order_quote_notional)
+                        .ok_or(VidaError::ArithmeticOverflow)?;
+                    if config.keeper_open_short_quote_notional > config.max_notional_quote_atomic {
+                        return Err(VidaError::AmountLimitExceeded.into());
+                    }
+                } else if side == 0 && reduce_only {
+                    config.keeper_open_short_quote_notional = config
+                        .keeper_open_short_quote_notional
+                        .saturating_sub(order_quote_notional);
+                }
             }
 
             let order_data = encode_phoenix_ioc_market_order(
@@ -807,20 +936,28 @@ pub fn process_instruction(
             {
                 return Err(VidaError::InvalidAssetMint.into());
             }
-            if phoenix_accounts.len() < 8
+            if phoenix_accounts.len() < 9
+                || *phoenix_accounts[0].key != PHOENIX_ETERNAL_PROGRAM_ID
                 || *phoenix_accounts[3].key != config.custody_pda
                 || *phoenix_accounts[4].key != config.custody_trader_account
+                || *phoenix_accounts[5].owner != PHOENIX_ETERNAL_PROGRAM_ID
                 || *phoenix_accounts[7].key != *cust_canon_ata.key
+                || *phoenix_accounts[8].key != SPL_TOKEN_PROGRAM_ID
             {
                 return Err(VidaError::InvalidVenueMarketOrTrader.into());
             }
             if *ember_accounts[0].key != config.custody_pda
+                || *ember_accounts[2].key != config.allowed_perp_collateral_mint
+                || *ember_accounts[3].key != config.allowed_perp_canonical_mint
                 || *ember_accounts[4].key != *cust_fake_ata.key
                 || *ember_accounts[5].key != *cust_canon_ata.key
                 || *ember_accounts[7].key != SPL_TOKEN_PROGRAM_ID
             {
                 return Err(VidaError::InvalidTokenAccountOwner.into());
             }
+            config.keeper_deployed_perp_collateral = config
+                .keeper_deployed_perp_collateral
+                .saturating_sub(amount);
 
             let mut phx_data = Vec::with_capacity(16);
             phx_data.extend_from_slice(&PHOENIX_DISC_WITHDRAW_FUNDS);
@@ -900,7 +1037,8 @@ pub fn process_instruction(
         // [3] target_program (readonly) -> MUST equal JUPITER_V6_PROGRAM_ID
         // [4] custody_source_ata (writable)
         // [5] custody_dest_ata (writable)
-        // [6..] Jupiter swap instruction accounts
+        // [6] perp_asset_map (readonly) -> Phoenix PerpAssetMap for trusted on-chain mark reference
+        // [7..] Jupiter swap instruction accounts
         VidaInstruction::ExecuteJupiterSwap {
             input_amount,
             min_out_amount,
@@ -911,7 +1049,7 @@ pub fn process_instruction(
             account_revision,
             swap_ix_data,
         } => {
-            if accounts.len() < 7 || input_amount == 0 || min_out_amount == 0 {
+            if accounts.len() < 8 || input_amount == 0 || min_out_amount == 0 {
                 return Err(VidaError::InvalidInstructionData.into());
             }
             let actor = &accounts[0];
@@ -920,7 +1058,8 @@ pub fn process_instruction(
             let target_prog = &accounts[3];
             let cust_src_ata = &accounts[4];
             let cust_dst_ata = &accounts[5];
-            let swap_accounts = &accounts[6..];
+            let perp_asset_map_info = &accounts[6];
+            let swap_accounts = &accounts[7..];
 
             let mut config = load_verified_config(program_id, config_info)?;
             let now = Clock::get()?.unix_timestamp;
@@ -932,6 +1071,7 @@ pub fn process_instruction(
                 account_revision,
                 auth_nonce,
             )?;
+            let is_owner = *actor.key == config.owner;
             if *custody_info.key != config.custody_pda {
                 return Err(VidaError::InvalidSeeds.into());
             }
@@ -939,17 +1079,55 @@ pub fn process_instruction(
                 return Err(VidaError::UnauthorizedCpiTarget.into());
             }
 
-            let valid_pair = (expected_input_mint == config.allowed_usdc_mint
-                && expected_output_mint == config.allowed_wsol_mint)
-                || (expected_input_mint == config.allowed_wsol_mint
-                    && expected_output_mint == config.allowed_usdc_mint);
-            if !valid_pair {
+            let is_usdc_to_wsol = expected_input_mint == config.allowed_usdc_mint
+                && expected_output_mint == config.allowed_wsol_mint;
+            let is_wsol_to_usdc = expected_input_mint == config.allowed_wsol_mint
+                && expected_output_mint == config.allowed_usdc_mint;
+            if !is_usdc_to_wsol && !is_wsol_to_usdc {
                 return Err(VidaError::InvalidAssetMint.into());
             }
-            if expected_input_mint == config.allowed_usdc_mint
-                && input_amount > config.max_notional_quote_atomic
+
+            let mark_ticks = read_trusted_perp_mark_ticks(
+                perp_asset_map_info,
+                &config.allowed_perp_market,
+            )?;
+            let policy_min_out = compute_owner_policy_swap_min_out(
+                input_amount,
+                mark_ticks,
+                config.max_slippage_bps,
+                is_usdc_to_wsol,
+            )?;
+            if !is_owner && min_out_amount < policy_min_out {
+                return Err(VidaError::MinOutputViolation.into());
+            }
+
+            if is_usdc_to_wsol {
+                if input_amount > config.max_notional_quote_atomic {
+                    return Err(VidaError::AmountLimitExceeded.into());
+                }
+                if !is_owner {
+                    config.keeper_deployed_spot_usdc = config
+                        .keeper_deployed_spot_usdc
+                        .checked_add(input_amount)
+                        .ok_or(VidaError::ArithmeticOverflow)?;
+                    if config.keeper_deployed_spot_usdc > config.max_notional_quote_atomic {
+                        return Err(VidaError::AmountLimitExceeded.into());
+                    }
+                }
+            } else {
+                let approx_usdc_in = (input_amount as u128)
+                    .checked_mul(mark_ticks as u128)
+                    .ok_or(VidaError::ArithmeticOverflow)?
+                    / 1_000_000u128;
+                if approx_usdc_in > config.max_notional_quote_atomic as u128 {
+                    return Err(VidaError::AmountLimitExceeded.into());
+                }
+            }
+
+            if !swap_accounts.iter().any(|a| *a.key == *cust_src_ata.key)
+                || !swap_accounts.iter().any(|a| *a.key == *cust_dst_ata.key)
             {
-                return Err(VidaError::AmountLimitExceeded.into());
+                return Err(VidaError::InvalidTokenAccountOwner.into());
             }
 
             let (src_mint, src_owner, pre_in) = parse_spl_token_account(cust_src_ata)?;
@@ -987,8 +1165,12 @@ pub fn process_instruction(
             if spent == 0 || spent > input_amount {
                 return Err(VidaError::AmountLimitExceeded.into());
             }
-            if received < min_out_amount {
+            if received < min_out_amount || (!is_owner && received < policy_min_out) {
                 return Err(VidaError::MinOutputViolation.into());
+            }
+            if !is_owner && is_wsol_to_usdc {
+                config.keeper_deployed_spot_usdc =
+                    config.keeper_deployed_spot_usdc.saturating_sub(received);
             }
 
             let mut dst = config_info.try_borrow_mut_data()?;

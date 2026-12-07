@@ -314,4 +314,46 @@ test('E2E — Auth challenge, preview allocation, collateral 15!=30, partial/ful
   );
   await expect(page.getByTestId('settlement-receipt')).toContainText('15.000000 Phoenix fakeUsdc');
   await expect(page.getByTestId('settlement-receipt')).toContainText('INCOMPLETE_LOCAL_FIXTURE');
+
+  // 5. Integrated Managed Mode on-chain journey at mobile (390x844) + desktop (1440x900)
+  await page.getByTestId('mode-managed').click();
+  await expect(page.getByTestId('btn-managed-init')).toBeVisible();
+  const managedMobileOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth + 4,
+  );
+  expect(managedMobileOverflow).toBe(false);
+
+  // Switch back to desktop viewport for remaining Managed & Hyperliquid verification
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.getByTestId('btn-managed-init').click();
+  await expect(page.getByTestId('managed-status-banner')).toContainText('On-chain InitializeAccount confirmed on-chain');
+
+  // Deposit $5 USDC + $5 fakeUsdc via Wallet Standard OwnerDepositSpl
+  await page.getByTestId('input-managed-dep-usdc').fill('5');
+  await page.getByTestId('input-managed-dep-fake').fill('5');
+  await page.getByTestId('btn-managed-deposit').click();
+  await expect(page.getByTestId('managed-status-banner')).toContainText('OwnerDepositSpl confirmed on-chain');
+  await expect(page.getByTestId('managed-deposited')).toContainText('$5.00 / $5.00');
+
+  // Sign mandate UpdatePolicy + SetKeeper, then Pause -> verify Keeper blocks safely -> Reserve & Withdraw back via OwnerWithdrawSpl
+  await page.getByTestId('btn-managed-mandate').click();
+  await expect(page.getByTestId('managed-status-banner')).toContainText('On-chain UpdatePolicy + SetKeeper confirmed on-chain');
+  await page.getByTestId('btn-managed-pause').click();
+  await expect(page.getByTestId('managed-authority-badge')).toContainText('PAUSED');
+  await page.getByTestId('btn-managed-keeper-run').click();
+  await expect(page.getByTestId('managed-status-banner')).toContainText('On-chain Keeper Evaluation completed');
+
+  await page.getByTestId('btn-managed-req-wd').click();
+  await expect(page.getByTestId('managed-status-banner')).toContainText('Reserve Withdrawal Entitlement completed');
+  const payoutBtn = page.locator('[data-testid^="btn-managed-payout-"]').first();
+  await payoutBtn.click();
+  await expect(page.getByTestId('managed-status-banner')).toContainText('OwnerWithdrawSpl Payout confirmed on-chain');
+
+  // 6. Integrated Hyperliquid Parity (P6) verification: cross-chain non-atomic planner + explicit BLOCKED writes
+  await page.getByTestId('mode-parity').click();
+  await expect(page.getByText('NO CROSS-CHAIN ATOMICITY')).toBeVisible();
+  await page.getByRole('button', { name: 'Attempt HL Execution (Blocked Test)' }).click();
+  await expect(page.getByText('EVM_EIP712_SIGNER_REQUIRED')).toBeVisible();
+  await page.getByRole('button', { name: 'Plan Separate Cross-Chain Legs' }).click();
+  await expect(page.getByText('"atomic": false')).toBeVisible();
 });

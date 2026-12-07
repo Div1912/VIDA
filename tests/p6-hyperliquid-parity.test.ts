@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   assertHyperliquidWriteBlocked,
   fetchHyperliquidSolSnapshot,
+  formatHyperliquidPerpPrice,
   HyperliquidExecutionBlockedError,
   parseHyperliquidAccountModePayload,
   parseHyperliquidMetaPayload,
@@ -80,10 +81,16 @@ test('P6.3 — Hyperliquid sizing enforces szDecimals rounding & $10.00 minimum 
     markPxUsd: 60,
     szDecimals: 2,
     maxSlippageBps: 150,
+    spotSolLamports: 418_500_000n, // 0.4185 SOL -> 0.41 SOL hedged + 0.0085 SOL residual
   });
   assert.equal(valid.valid, true);
-  assert.equal(valid.roundedSizeDecimal, '0.41'); // floor(25/60 * 100) / 100 = 0.41
+  assert.equal(valid.roundedSizeDecimal, '0.41');
   assert.equal(valid.roundedSizeAtoms, 41n);
+  assert.equal(valid.hedgedSolLamports, 410_000_000n);
+  assert.equal(valid.residualUnhedgedSolLamports, 8_500_000n);
+  // Hyperliquid 5-sig-fig + (6 - szDecimals = 4) decimal precision rule
+  assert.equal(formatHyperliquidPerpPrice(145.784925, 2), '145.78');
+  assert.equal(formatHyperliquidPerpPrice(59.10, 2), '59.1');
 });
 
 test('P6.4 — Cross-chain workflow prohibits false atomicity & blocks unverified Hyperliquid execution/Managed/bridge writes', () => {

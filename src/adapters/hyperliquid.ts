@@ -76,10 +76,14 @@ export interface HyperliquidOrderSizingResult {
   readonly valid: boolean;
   readonly reasonCode: string;
   readonly requestedNotionalUsdcAtomic: bigint;
+  readonly spotSolLamports: bigint;
+  readonly hedgedSolLamports: bigint;
+  readonly residualUnhedgedSolLamports: bigint;
   readonly roundedSizeDecimal: string;
   readonly roundedSizeAtoms: bigint;
   readonly estimatedNotionalUsdcAtomic: bigint;
   readonly conservativeLimitPriceUsd: number;
+  readonly conservativeLimitPriceStr: string;
   readonly minOrderNotionalUsdcAtomic: bigint;
 }
 
@@ -91,12 +95,14 @@ export interface CrossChainCompositePlan {
     readonly venue: 'JUPITER_SOLANA';
     readonly direction: 'USDC_TO_SOL';
     readonly notionalUsdcAtomic: bigint;
+    readonly expectedSpotSolLamports: bigint;
     readonly custodyLayer: 'SOLANA_WALLET_OR_VIDA_CUSTODY_PDA';
   };
   readonly leg2HyperliquidPerp: {
     readonly venue: 'HYPERLIQUID_PERP';
     readonly direction: 'SHORT_SOL';
     readonly sizing: HyperliquidOrderSizingResult;
+    readonly hedgeResidualLamports: bigint;
     readonly capabilityStatus: 'BLOCKED';
     readonly blockReason: string;
   };
@@ -284,44 +290,72 @@ export async function fetchHyperliquidAccountModeState(
   });
 }
 
+/**
+ * Formats a Hyperliquid perp limit price complying with L1 tick rules:
+ * max 5 significant figures and max (6 - szDecimals) decimal places (integer prices exempt).
+ */
+export function formatHyperliquidPerpPrice(priceUsd: number, szDecimals: number): string {
+  if (!Number.isFinite(priceUsd) || priceUsd <= 0) return '0';
+  const maxDecimals = Math.max(0, 6 - szDecimals);
+  if (Number.isInteger(priceUsd)) {
+    return priceUsd.toString();
+  }
+  const sigFigNum = Number(priceUsd.toPrecision(5));
+  const fixedStr = sigFigNum.toFixed(maxDecimals);
+  return String(Number(fixedStr));
+}
+
 export function sizeHyperliquidSolShort(params: {
   requestedNotionalUsdcAtomic: bigint;
   markPxUsd: number;
   szDecimals: number;
   maxSlippageBps: number;
+  spotSolLamports?: bigint;
 }): HyperliquidOrderSizingResult {
   if (!Number.isFinite(params.markPxUsd) || params.markPxUsd <= 0) {
     return {
       valid: false,
       reasonCode: 'INVALID_HYPERLIQUID_MARK_PRICE',
       requestedNotionalUsdcAtomic: params.requestedNotionalUsdcAtomic,
+      spotSolLamports: params.spotSolLamports ?? 0n,
+      hedgedSolLamports: 0n,
+      residualUnhedgedSolLamports: params.spotSolLamports ?? 0n,
       roundedSizeDecimal: '0',
       roundedSizeAtoms: 0n,
       estimatedNotionalUsdcAtomic: 0n,
       conservativeLimitPriceUsd: 0,
+      conservativeLimitPriceStr: '0',
       minOrderNotionalUsdcAtomic: HYPERLIQUID_MIN_ORDER_NOTIONAL_USDC_ATOMIC,
     };
   }
 
   const lotMultiplier = 10 ** params.szDecimals;
   const notionalUsd = Number(params.requestedNotionalUsdcAtomic) / 1e6;
-  const rawSol = notionalUsd / params.markPxUsd;
-  const roundedLots = Math.floor(rawSol * lotMultiplier);
+  const spotSolLamports =
+    params.spotSolLamports ?? BigInt(Math.floor((notionalUsd / params.markPxUsd) * 1e9));
+  const lamportsPerLot = BigInt(10 ** (9 - params.szDecimals));
+  const roundedLots = Number(spotSolLamports / lamportsPerLot);
   const roundedSol = roundedLots / lotMultiplier;
+  const hedgedSolLamports = BigInt(roundedLots) * lamportsPerLot;
+  const residualUnhedgedSolLamports = spotSolLamports - hedgedSolLamports;
   const estimatedNotionalAtomic = BigInt(Math.round(roundedSol * params.markPxUsd * 1e6));
-  const conservativeLimitPriceUsd = Number(
-    (params.markPxUsd * (1 - params.maxSlippageBps / 10_000)).toFixed(4),
-  );
+  const rawLimit = params.markPxUsd * (1 - params.maxSlippageBps / 10_000);
+  const conservativeLimitPriceStr = formatHyperliquidPerpPrice(rawLimit, params.szDecimals);
+  const conservativeLimitPriceUsd = Number(conservativeLimitPriceStr);
 
   if (roundedLots <= 0 || estimatedNotionalAtomic < HYPERLIQUID_MIN_ORDER_NOTIONAL_USDC_ATOMIC) {
     return {
       valid: false,
       reasonCode: 'BELOW_HYPERLIQUID_MIN_NOTIONAL_10_USDC',
       requestedNotionalUsdcAtomic: params.requestedNotionalUsdcAtomic,
+      spotSolLamports,
+      hedgedSolLamports,
+      residualUnhedgedSolLamports,
       roundedSizeDecimal: roundedSol.toFixed(params.szDecimals),
       roundedSizeAtoms: BigInt(roundedLots),
       estimatedNotionalUsdcAtomic: estimatedNotionalAtomic,
       conservativeLimitPriceUsd,
+      conservativeLimitPriceStr,
       minOrderNotionalUsdcAtomic: HYPERLIQUID_MIN_ORDER_NOTIONAL_USDC_ATOMIC,
     };
   }
@@ -330,10 +364,14 @@ export function sizeHyperliquidSolShort(params: {
     valid: true,
     reasonCode: 'SIZE_WITHIN_SZ_DECIMALS_AND_MIN_NOTIONAL',
     requestedNotionalUsdcAtomic: params.requestedNotionalUsdcAtomic,
+    spotSolLamports,
+    hedgedSolLamports,
+    residualUnhedgedSolLamports,
     roundedSizeDecimal: roundedSol.toFixed(params.szDecimals),
     roundedSizeAtoms: BigInt(roundedLots),
     estimatedNotionalUsdcAtomic: estimatedNotionalAtomic,
     conservativeLimitPriceUsd,
+    conservativeLimitPriceStr,
     minOrderNotionalUsdcAtomic: HYPERLIQUID_MIN_ORDER_NOTIONAL_USDC_ATOMIC,
   };
 }
@@ -343,6 +381,7 @@ export function planCrossChainSolanaSpotHyperliquidShort(params: {
   markPxUsd: number;
   szDecimals: number;
   maxSlippageBps: number;
+  spotSolLamports?: bigint;
   hasEvmEip712Signer?: boolean;
   hasVerifiedBridge?: boolean;
 }): CrossChainCompositePlan {
@@ -351,8 +390,9 @@ export function planCrossChainSolanaSpotHyperliquidShort(params: {
     markPxUsd: params.markPxUsd,
     szDecimals: params.szDecimals,
     maxSlippageBps: params.maxSlippageBps,
+    spotSolLamports: params.spotSolLamports,
   });
-  const planId = `hlx_${createHash('sha256').update(`${params.requestedNotionalUsdcAtomic}:${params.markPxUsd}:${params.maxSlippageBps}`).digest('hex').slice(0, 12)}`;
+  const planId = `hlx_${createHash('sha256').update(`${params.requestedNotionalUsdcAtomic}:${params.markPxUsd}:${params.maxSlippageBps}:${sizing.spotSolLamports}`).digest('hex').slice(0, 12)}`;
 
   const blockReasons: string[] = [];
   if (!params.hasEvmEip712Signer) {
@@ -374,12 +414,14 @@ export function planCrossChainSolanaSpotHyperliquidShort(params: {
       venue: 'JUPITER_SOLANA',
       direction: 'USDC_TO_SOL',
       notionalUsdcAtomic: params.requestedNotionalUsdcAtomic,
+      expectedSpotSolLamports: sizing.spotSolLamports,
       custodyLayer: 'SOLANA_WALLET_OR_VIDA_CUSTODY_PDA',
     },
     leg2HyperliquidPerp: {
       venue: 'HYPERLIQUID_PERP',
       direction: 'SHORT_SOL',
       sizing,
+      hedgeResidualLamports: sizing.residualUnhedgedSolLamports,
       capabilityStatus: 'BLOCKED',
       blockReason: blockReasons.join(' | ') || 'BLOCKED_EVM_EXECUTION_NOT_QUALIFIED',
     },
