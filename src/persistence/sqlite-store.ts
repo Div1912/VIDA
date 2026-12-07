@@ -29,6 +29,13 @@ export interface StoredAuthSession {
   readonly revokedAtMs: number | null;
 }
 import type { AuthoritativeAccountState, CapabilityStatus } from '../domain/service.js';
+import type {
+  ManagedAccountRecord,
+  ManagedEventRecord,
+  ManagedKeeperLease,
+  ManagedOperationRecord,
+  ManagedWithdrawalRequest,
+} from '../managed/vida-managed-types.js';
 
 function jsonStringifyBigInt(value: unknown): string {
   return JSON.stringify(value, (_k, v) =>
@@ -162,6 +169,43 @@ export class VidaSqliteStore {
         payload_json TEXT NOT NULL,
         updated_at_ms INTEGER NOT NULL,
         PRIMARY KEY (operation_id, leg, attempt_no)
+      );
+
+      CREATE TABLE IF NOT EXISTS managed_accounts (
+        owner_address TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS managed_operations (
+        operation_id TEXT PRIMARY KEY,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        owner_address TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS managed_withdrawals (
+        withdrawal_id TEXT PRIMARY KEY,
+        owner_address TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS managed_events (
+        event_id TEXT PRIMARY KEY,
+        owner_address TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS managed_keeper_leases (
+        owner_address TEXT PRIMARY KEY,
+        worker_id TEXT NOT NULL,
+        lease_token TEXT NOT NULL,
+        acquired_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL
       );
     `);
   }
@@ -564,6 +608,151 @@ export class VidaSqliteStore {
         .all() as { payload_json: string }[];
     }
     return rows.map((r) => jsonParseBigInt<LegAttemptRecord>(r.payload_json));
+  }
+
+  saveManagedAccount(record: ManagedAccountRecord): void {
+    this.db
+      .prepare(
+        'INSERT INTO managed_accounts (owner_address, payload_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(owner_address) DO UPDATE SET payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms',
+      )
+      .run(record.ownerAddress, jsonStringifyBigInt(record), record.updatedAtMs);
+  }
+
+  loadManagedAccount(ownerAddress: string): ManagedAccountRecord | undefined {
+    const row = this.db
+      .prepare('SELECT payload_json FROM managed_accounts WHERE owner_address = ?')
+      .get(ownerAddress) as { payload_json: string } | undefined;
+    return row ? jsonParseBigInt<ManagedAccountRecord>(row.payload_json) : undefined;
+  }
+
+  loadAllManagedAccounts(): ManagedAccountRecord[] {
+    const rows = this.db
+      .prepare('SELECT payload_json FROM managed_accounts ORDER BY updated_at_ms DESC')
+      .all() as { payload_json: string }[];
+    return rows.map((r) => jsonParseBigInt<ManagedAccountRecord>(r.payload_json));
+  }
+
+  saveManagedOperation(op: ManagedOperationRecord): void {
+    this.db
+      .prepare(
+        'INSERT INTO managed_operations (operation_id, idempotency_key, owner_address, payload_json, updated_at_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT(operation_id) DO UPDATE SET payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms',
+      )
+      .run(op.operationId, op.idempotencyKey, op.ownerAddress, jsonStringifyBigInt(op), op.updatedAtMs);
+  }
+
+  loadManagedOperations(ownerAddress?: string): ManagedOperationRecord[] {
+    const rows = (
+      ownerAddress
+        ? this.db
+            .prepare(
+              'SELECT payload_json FROM managed_operations WHERE owner_address = ? ORDER BY updated_at_ms DESC',
+            )
+            .all(ownerAddress)
+        : this.db
+            .prepare('SELECT payload_json FROM managed_operations ORDER BY updated_at_ms DESC')
+            .all()
+    ) as { payload_json: string }[];
+    return rows.map((r) => jsonParseBigInt<ManagedOperationRecord>(r.payload_json));
+  }
+
+  loadManagedOperationByIdempotencyKey(idempotencyKey: string): ManagedOperationRecord | undefined {
+    const row = this.db
+      .prepare('SELECT payload_json FROM managed_operations WHERE idempotency_key = ?')
+      .get(idempotencyKey) as { payload_json: string } | undefined;
+    return row ? jsonParseBigInt<ManagedOperationRecord>(row.payload_json) : undefined;
+  }
+
+  saveManagedWithdrawal(req: ManagedWithdrawalRequest): void {
+    this.db
+      .prepare(
+        'INSERT INTO managed_withdrawals (withdrawal_id, owner_address, payload_json, updated_at_ms) VALUES (?, ?, ?, ?) ON CONFLICT(withdrawal_id) DO UPDATE SET payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms',
+      )
+      .run(req.withdrawalId, req.ownerAddress, jsonStringifyBigInt(req), req.updatedAtMs);
+  }
+
+  loadManagedWithdrawals(ownerAddress?: string): ManagedWithdrawalRequest[] {
+    const rows = (
+      ownerAddress
+        ? this.db
+            .prepare(
+              'SELECT payload_json FROM managed_withdrawals WHERE owner_address = ? ORDER BY updated_at_ms DESC',
+            )
+            .all(ownerAddress)
+        : this.db
+            .prepare('SELECT payload_json FROM managed_withdrawals ORDER BY updated_at_ms DESC')
+            .all()
+    ) as { payload_json: string }[];
+    return rows.map((r) => jsonParseBigInt<ManagedWithdrawalRequest>(r.payload_json));
+  }
+
+  appendManagedEvent(ev: ManagedEventRecord): void {
+    this.db
+      .prepare(
+        'INSERT OR IGNORE INTO managed_events (event_id, owner_address, kind, payload_json, created_at_ms) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run(ev.eventId, ev.ownerAddress, ev.kind, jsonStringifyBigInt(ev), ev.createdAtMs);
+  }
+
+  loadManagedEvents(ownerAddress?: string): ManagedEventRecord[] {
+    const rows = (
+      ownerAddress
+        ? this.db
+            .prepare(
+              'SELECT payload_json FROM managed_events WHERE owner_address = ? ORDER BY created_at_ms DESC',
+            )
+            .all(ownerAddress)
+        : this.db
+            .prepare('SELECT payload_json FROM managed_events ORDER BY created_at_ms DESC')
+            .all()
+    ) as { payload_json: string }[];
+    return rows.map((r) => jsonParseBigInt<ManagedEventRecord>(r.payload_json));
+  }
+
+  tryAcquireManagedLease(
+    ownerAddress: string,
+    workerId: string,
+    leaseToken: string,
+    ttlMs = 30_000,
+    nowMs = Date.now(),
+  ): ManagedKeeperLease | null {
+    return this.runInTransaction(() => {
+      const existing = this.db
+        .prepare('SELECT * FROM managed_keeper_leases WHERE owner_address = ?')
+        .get(ownerAddress) as
+        | {
+            owner_address: string;
+            worker_id: string;
+            lease_token: string;
+            acquired_at_ms: number;
+            expires_at_ms: number;
+          }
+        | undefined;
+      if (existing && existing.expires_at_ms > nowMs && existing.lease_token !== leaseToken) {
+        return null;
+      }
+      const expiresAtMs = nowMs + ttlMs;
+      this.db
+        .prepare(
+          'INSERT INTO managed_keeper_leases (owner_address, worker_id, lease_token, acquired_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT(owner_address) DO UPDATE SET worker_id = excluded.worker_id, lease_token = excluded.lease_token, acquired_at_ms = excluded.acquired_at_ms, expires_at_ms = excluded.expires_at_ms',
+        )
+        .run(ownerAddress, workerId, leaseToken, nowMs, expiresAtMs);
+      return {
+        ownerAddress,
+        workerId,
+        leaseToken,
+        acquiredAtMs: nowMs,
+        expiresAtMs,
+      };
+    });
+  }
+
+  releaseManagedLease(ownerAddress: string, leaseToken: string): boolean {
+    return this.runInTransaction(() => {
+      const res = this.db
+        .prepare('DELETE FROM managed_keeper_leases WHERE owner_address = ? AND lease_token = ?')
+        .run(ownerAddress, leaseToken);
+      return Number(res.changes ?? 0) > 0;
+    });
   }
 
   close(): void {

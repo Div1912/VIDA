@@ -1,27 +1,25 @@
 # VIDA status
 
 **Updated:** 2026-12-07  
-**Active Gate:** **P4.1 Local Surfpool Managed Authority & Program Verified** (`3/3` Cargo, `1/1` Surfpool SBF + 11 adverse checks; P3 Trade remains **FROZEN** at `40/40` offline & `8/8` Surfpool; **DEPLOYED P0/P2 REMAIN BLOCKED**; **`C09` REMAINS SIMULATED**)
+**Active Gate:** **P4, P5, and P6 Local/Read-Only Scopes Completed** (`53/53` offline+HL tests, `3/3` Cargo, `8/8` Surfpool P3, `1/1` Surfpool SBF P4, Next.js build pass); ready for **P7 — Integrated Product & Release Evidence**; **DEPLOYED P0/P2 & HL WRITES REMAIN BLOCKED**
 
-## P4.1 Completion Summary
+## P4–P6 Checkpoint Summary
 
-- **Toolchain Qualified (`rust-toolchain.toml`, `Cargo.toml`, `Cargo.lock`):** Pinned `rustc 1.100.1` / `cargo 1.100.1`, `solana-cli 4.4.2`, `cargo-build-sbf 4.5.0` (platform-tools `v1.57`), and native `solana-program =2.2.1` + `borsh =1.5.7` in WSL2 Ubuntu `24.04.2 LTS` (`surfpool 1.9.0`), leaving frozen TypeScript dependencies unmodified.
-- **Venue Authority Proven on Surfpool:** Verified `Custody PDA` SPL ATA ownership, Phoenix `RegisterTrader` PDA authority (`SetTraderCapabilitiesDelegated` remains local fixture-admin-gated), native `DelegateTrader` (`positionAuthority` places orders while `WithdrawFunds` rejects non-`authority`, without enforcing pause/expiry/policy or Jupiter spot limits), and Jupiter V2 `/swap/v2/build` CPI with `wrapAndUnwrapSol=false`.
-- **Minimal Non-Pooled Program & TypeScript Client (`programs/vida_managed/**`, `src/managed/**`):** Implemented per-owner `AccountConfig` (`["vida_account", owner]`, `349` bytes) + `Custody PDA` (`["vida_custody", owner]`), owner-only external withdrawal (`OwnerWithdrawSpl`), owner recovery/pause/revocation/policy updates, CPI allowlists (`EMBER`, `PHOENIX_ETERNAL`, `JUPITER_V6`), perp tick/notional bounds, swap `min_out_amount` verification, and monotonic `next_auth_nonce` replay protection (`132K` SBF).
-- **Direct On-Chain Adverse Enforcement (`scripts/p4-managed-program.test.ts`):** Verified positive flow (`InitializeAccount`, `OwnerDepositSpl`, `ExecutePhoenixDeposit`, `ExecuteJupiterSwap`, `ExecutePhoenixOrder` SHORT & `ReduceOnly`, `SetPaused`, unilateral Owner recovery without keeper, `ExecutePhoenixWithdrawToCustody`, `OwnerWithdrawSpl`, `UpdatePolicy`, `SetKeeper`) and all 11 adverse rejections (`6004`–`6017`) on Surfpool.
-- **Explicit P4.2 Prerequisites Preserved (`docs/P4_HANDOFF.md`):** Keep off-chain Jupiter refreshed-quote `min_out_amount` binding, explicit external-collateral reconciliation events vs net delta classification, and durable multi-process worker coordination alongside on-chain nonces, plus explicit note of local deployer upgrade authority.
+- **P4 Managed Authority ([vida-managed-authority.ts](file:///d:/Dev/VIDA/src/managed/vida-managed-authority.ts)):** Bound Jupiter refreshed quotes to on-chain `min_out_amount`, added zero-keeper `buildOwnerUnilateralRecoveryPlan`, and published `PROGRAM_ENFORCED` vs `VENUE_ENFORCED` vs `SERVICE_ONLY` controls (`P4.10`–`P4.12` + `npm run test:p4`).
+- **P5 Managed Lifecycle ([vida-managed-service.ts](file:///d:/Dev/VIDA/src/managed/vida-managed-service.ts), [sqlite-store.ts](file:///d:/Dev/VIDA/src/persistence/sqlite-store.ts), `app/api/managed/**`, [managed-dashboard.tsx](file:///d:/Dev/VIDA/components/managed-dashboard.tsx)):** Implemented non-pooled SQLite custody accounting, multi-worker lease locks, cost-aware `IDLE`/`HOLD`/`ENTER`/`UNWIND` evaluation, process-restart `UNKNOWN` recovery, owner pause/revocation preservation of open lots, external delta pause (`PAUSED_EXTERNAL_CHANGE`), multi-stage withdrawal tracking (`REQUESTED` → `CONFIRMED_PAID`), and top-level UI mode switching (`P5.1`–`P5.5`).
+- **P6 Hyperliquid Parity ([hyperliquid.ts](file:///d:/Dev/VIDA/src/adapters/hyperliquid.ts), `app/api/hyperliquid/route.ts`, [hyperliquid-parity-panel.tsx](file:///d:/Dev/VIDA/components/hyperliquid-parity-panel.tsx)):** Verified live `/info` `metaAndAssetCtxs`, `spotMetaAndAssetCtxs`, `clearinghouseState`, `spotClearinghouseState`, `userAbstraction` on Testnet/Mainnet read-only (`1h` funding, `szDecimals: 2`, `$10` min notional), cross-chain non-atomic leg decomposition, and fail-closed `501` blocking on order/agent/bridge writes (`P6.1`–`P6.5`).
 
 ## Verified Commands
 
-- `cargo test -p vida_managed`: **3 passed, 0 failed** (`pack_roundtrip_and_order_bytes`, `perp_price_and_amount_bounds`, `keeper_delegation_guards_and_owner_override`)
-- `cargo build-sbf`: **exit 0** (`target/deploy/vida_managed.so`, `132K`)
-- `npm run test:p4`: **1 passed, 0 failed, 0 skipped** (`scripts/p4-managed-program.test.ts` live Surfpool SBF)
-- `npm run test:surfpool`: **8 passed, 0 failed, 0 skipped** (`S2.1`–`S2.8` live Surfpool)
 - `npm run typecheck`: **exit 0**
-- `npm test`: **40 passed, 0 failed, 0 skipped** (`P1.1`–`P1.19`, `P2.1`–`P2.12`, `P3.1`–`P3.9`)
-- `npm run build`: **exit 0** (`next@15.5.12`)
+- `npm test`: **53 passed, 0 failed, 0 skipped** (`P1`–`P6`, including live HL `/info` `P6.5`)
+- `npm run build`: **exit 0** (`next@15.5.12`, 15 API routes)
 
-## Blockers & Next Action
+## Outstanding Validation & Security Issues Recorded for P7
 
-- **Blockers:** Deployed Devnet/Testnet P0/P2 gates remain **BLOCKED**; Phoenix local capability activation requires fixture admin; `C09` extension signing remains **SIMULATED**; P4.2 keeper runtime & UI integration not yet built.
-- **Exact Next Action:** Execute **P4.2** — integrate `src/managed/` Custody PDA instruction builders and Jupiter refreshed-quote `min_out_amount` binding into Managed runtime orchestration (`MANUAL`/`SUGGEST`/`DELEGATED`) against Surfpool without altering frozen P3 Trade paths.
+1. **Managed API On-Chain Binding (`/api/managed/account`, `/api/managed/withdraw`):** Currently record `RECORD_DEPOSIT` & `CONFIRMED_PAID` state via authenticated JSON for P5 UI simulation; enforce prepared unsigned tx verification + on-chain receipt verification identically to Trade `/api/operations/*` before live use.
+2. **Playwright Integrated E2E & Accessibility (`P7`):** Expand `tests/e2e/trade-ui.spec.ts` across `Managed Mode` and `Hyperliquid Parity` tabs (desktop & mobile) and validate `ACCEPTANCE_MAP.md`.
+3. **Hyperliquid Writes, Bridge & Managed (`C10`–`C13`, `C15`):** EVM EIP-712 signer, funded Testnet execution, `approveAgent` Managed proof, and Arbitrum bridging remain **BLOCKED**.
+4. **Upgrade/Onboarding Trust & Deployed Gates:** `vida_managed` deployer upgrade authority & Phoenix fixture capability admin remain local; deployed Devnet/Testnet P0/P2 remain **BLOCKED**; `C09` remains **SIMULATED**.
+
+- **Exact Next Action:** Execute **P7 — Integrated Product & Release Evidence**.

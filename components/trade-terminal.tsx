@@ -16,6 +16,8 @@ import {
   Wallet,
 } from 'lucide-react';
 import { Badge, Button, Card, CardContent, CardHeader, Input } from './ui/primitives';
+import { ManagedDashboard } from './managed-dashboard';
+import { HyperliquidParityPanel } from './hyperliquid-parity-panel';
 import {
   connectStandardWallet,
   disconnectStandardWallet,
@@ -297,6 +299,7 @@ const SCREENS: Array<{ id: ScreenId; label: string; icon: React.ReactNode }> = [
 ];
 
 export default function TradeTerminal() {
+  const [productMode, setProductMode] = useState<'TRADE' | 'MANAGED' | 'PARITY'>('TRADE');
   const [screen, setScreen] = useState<ScreenId>('wallet');
   const [discoveredWallets, setDiscoveredWallets] = useState<DiscoveredSolanaWallet[]>([]);
   const [connected, setConnected] = useState<ConnectedBrowserWallet | null>(null);
@@ -856,27 +859,78 @@ export default function TradeTerminal() {
           </div>
         </div>
 
-        {/* Navigation Tabs across 7 screens */}
-        <nav className="mx-auto flex max-w-7xl gap-1 overflow-x-auto px-4 pb-2">
-          {SCREENS.map((s) => (
+        {/* Product Mode Switcher & Trade Navigation Tabs */}
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-4 pb-2 flex-wrap">
+          <div className="inline-flex rounded-md border border-slate-800 bg-[#070b12] p-0.5 text-[11px]">
             <button
-              key={s.id}
-              data-testid={`nav-${s.id}`}
-              onClick={() => setScreen(s.id)}
-              className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                screen === s.id
-                  ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/40'
-                  : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200 border border-transparent'
+              type="button"
+              data-testid="mode-trade"
+              onClick={() => setProductMode('TRADE')}
+              className={`rounded px-2.5 py-1 font-medium cursor-pointer ${
+                productMode === 'TRADE'
+                  ? 'bg-cyan-500/20 text-cyan-300'
+                  : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              {s.icon}
-              {s.label}
+              Trade Mode (Direct)
             </button>
-          ))}
-        </nav>
+            <button
+              type="button"
+              data-testid="mode-managed"
+              onClick={() => setProductMode('MANAGED')}
+              className={`rounded px-2.5 py-1 font-medium cursor-pointer ${
+                productMode === 'MANAGED'
+                  ? 'bg-cyan-500/20 text-cyan-300'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Managed Mode (PDA + Keeper)
+            </button>
+            <button
+              type="button"
+              data-testid="mode-parity"
+              onClick={() => setProductMode('PARITY')}
+              className={`rounded px-2.5 py-1 font-medium cursor-pointer ${
+                productMode === 'PARITY'
+                  ? 'bg-cyan-500/20 text-cyan-300'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Hyperliquid Parity (P6)
+            </button>
+          </div>
+        </div>
+        {productMode === 'TRADE' && (
+          <nav className="mx-auto flex max-w-7xl gap-1 overflow-x-auto px-4 pb-2">
+            {SCREENS.map((s) => (
+              <button
+                key={s.id}
+                data-testid={`nav-${s.id}`}
+                onClick={() => setScreen(s.id)}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  screen === s.id
+                    ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/40'
+                    : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200 border border-transparent'
+                }`}
+              >
+                {s.icon}
+                {s.label}
+              </button>
+            ))}
+          </nav>
+        )}
       </header>
 
       <main className="mx-auto max-w-7xl space-y-4 px-4 py-5">
+        {productMode === 'MANAGED' ? (
+          <ManagedDashboard
+            connectedAddress={connected?.address ?? null}
+            authAuthenticated={!!dash?.authSession?.authenticated}
+          />
+        ) : productMode === 'PARITY' ? (
+          <HyperliquidParityPanel />
+        ) : (
+          <>
         {bannerError && (
           <div
             data-testid="error-banner"
@@ -1879,6 +1933,8 @@ export default function TradeTerminal() {
               )}
             </CardContent>
           </Card>
+        )}
+          </>
         )}
       </main>
     </div>

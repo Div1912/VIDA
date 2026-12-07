@@ -263,3 +263,18 @@ None yet. Append concise records after actual work. Keep detailed logs in the re
   - `npm run test:surfpool`: **8 passed, 0 failed, 0 skipped** (`S2.1`–`S2.8` on Surfpool `1.9.0`).
   - `npm run typecheck`: **exit 0**; `npm test`: **40 passed, 0 failed, 0 skipped**; `npm run build`: **exit 0** (`next@15.5.12`).
 - **What This Does NOT Claim:** Surfpool simulation, local fixture admin onboarding (`SetTraderCapabilitiesDelegated`), local deployer upgrade authority, and synthetic `fakeUsdc` remain local `SIMULATED` controls. Deployed Devnet/Testnet P0/P2 gates stay **BLOCKED**, `C09` remains **SIMULATED**, and P4.2 off-chain keeper runtime integration + Jupiter refreshed-quote `min_out_amount` / external delta classification / multi-process locking remain open per `docs/P4_HANDOFF.md`.
+
+## 2026-12-07 — P4 Authority Completion, P5 Managed Lifecycle & P6 Hyperliquid Parity
+
+- **P4 Finalization (`src/managed/vida-managed-authority.ts`, `tests/p4-managed-authority.test.ts`):**
+  - Implemented `bindJupiterQuoteToManagedSwap` / `buildExecuteJupiterSwapFromQuoteIx`, zero-keeper `buildOwnerUnilateralRecoveryPlan`, and `describeManagedTrustModel` distinguishing `PROGRAM_ENFORCED`, `VENUE_ENFORCED`, and `SERVICE_ONLY` controls (`P4.10`–`P4.12`).
+- **P5 Complete Managed Lifecycle (`src/managed/{vida-managed-types,vida-managed-service,vida-managed-runtime}.ts`, `src/persistence/sqlite-store.ts`, `app/api/managed/*`, `components/managed-dashboard.tsx`, `tests/p5-managed-lifecycle.test.ts`):**
+  - Added isolated SQLite Managed tables (`managed_accounts`, `managed_operations`, `managed_withdrawals`, `managed_events`, `managed_keeper_leases`), durable multi-worker lease locking, cost-aware `IDLE`/`HOLD`/`ENTER_PAIR`/`UNWIND_FOR_WITHDRAWAL`/`BLOCKED_STALE_DATA` decisions, process-restart recovery on `UNKNOWN_OUTCOME` keeper steps, owner pause/revocation without closing open perp lots, external deposit reconciliation pausing automation (`PAUSED_EXTERNAL_CHANGE`), and 6-stage owner withdrawal tracking (`P5.1`–`P5.5`).
+- **P6 Hyperliquid Route Parity (`src/adapters/hyperliquid.ts`, `app/api/hyperliquid/route.ts`, `components/hyperliquid-parity-panel.tsx`, `tests/p6-hyperliquid-parity.test.ts`):**
+  - Verified live HTTP 200 reachability of `https://api.hyperliquid-testnet.xyz/info` and `https://api.hyperliquid.xyz/info` (`metaAndAssetCtxs`, `spotMetaAndAssetCtxs`, `clearinghouseState`, `spotClearinghouseState`, `userAbstraction`, `extraAgents`, `openOrders`) preserving `1h` funding cadence, `szDecimals: 2`, `$10` min order notional, and split vs unified collateral semantics (`P6.1`–`P6.5`).
+  - Kept order execution (`SUBMIT_ORDER`), EVM Managed (`APPROVE_AGENT_MANAGED`), and Arbitrum bridging (`BRIDGE_TRANSFER`) strictly fail-closed (`HTTP 501 BLOCKED`) and prohibited false cross-chain atomicity (`atomic: false`, compensating spot unwind recovery).
+- **Verification Commands After Final Source Edits:**
+  - `npm run typecheck`: **exit 0**.
+  - `npm test`: **53 passed, 0 failed, 0 skipped** (`P1`–`P6`, including live Hyperliquid Testnet `/info` `P6.5`).
+  - `npm run build`: **exit 0** (`next@15.5.12`, 15 API routes + `Trade` / `Managed` / `Hyperliquid Parity` UI modes).
+- **Recorded P7 Issues:** Tighten `/api/managed/{account,withdraw}` from authenticated local simulation inputs to unsigned wallet tx preparation + verified receipt confirmation matching Trade `/api/operations/*`; expand Playwright E2E coverage across Managed & Hyperliquid views; resolve Hyperliquid EIP-712 EVM signing / Arbitrum bridge blockers before claiming non-Solana execution; review local `vida_managed` upgrade authority before any deployment.
