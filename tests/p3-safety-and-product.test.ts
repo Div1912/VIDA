@@ -49,6 +49,26 @@ function seedMockRuntimeState(
 ) {
   rt.transport.getSolBalance = async () => 2_000_000_000n;
   rt.transport.getTokenBalance = async () => params.mainnetUsdcBalance ?? 25_000_000n;
+  rt.phoenix.readLiveSolMarketSnapshot = async () => ({
+    symbol: 'SOL',
+    marketAddress: 'mock_sol_perp',
+    status: 1,
+    bestBidUsd: 149.5,
+    bestAskUsd: 150.5,
+    bestBidTicks: 149_500n,
+    bestAskTicks: 150_500n,
+    tickSizeInQuoteLotsPerBaseLot: 10n,
+    midUsd: 150.0,
+    bidDepthBaseLots: 1000n,
+    askDepthBaseLots: 1000n,
+    baseLotDecimals: 2,
+    lotSizeAtoms: 10_000_000n,
+    defaultTakerFeeMicro: 500,
+    orderbookLastUpdateSlot: 40n,
+    currentSlot: 42n,
+    fundingStatus: 'UNAVAILABLE_LOCAL_FIXTURE',
+    observedAtMs: Date.now(),
+  });
   rt.phoenix.resolveUserTraderInfo = async (addr: string) => ({
     authority: addr,
     traderAccount: `trader_${addr.slice(0, 8)}`,
@@ -236,6 +256,8 @@ test(
         attributableRemainingCollateralAtomic: 14_500_000n,
         realizedPerpPnlAtomic: -500_000n,
         venueCollateralAfterAtomic: 34_500_000n,
+        lastReconciledTraderCollateralAtomic: 34_500_000n,
+        lastReconciledPerpBaseLots: 0n,
       };
       (rt as unknown as { saveStrategy: Function }).saveStrategy(closedS1);
 

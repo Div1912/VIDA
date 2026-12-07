@@ -77,6 +77,7 @@ interface DashboardState {
       accountRevision: number;
       availableFreeQuoteAtomic: string;
       authorityState: string;
+      automationState?: string;
       environment: string;
       policy: {
         policyVersion: number;
@@ -108,6 +109,9 @@ interface DashboardState {
     contributedPerpCollateralAtomic?: string;
     perpDepositFakeUsdcAtomic: string;
     unrelatedVenueCollateralBeforeAtomic?: string;
+    externalCollateralNetDeltaAtomic?: string;
+    externalChangeStatus?: string;
+    externalChangeNote?: string;
     withdrawnStrategyCollateralAtomic?: string;
     attributableRemainingCollateralAtomic?: string;
     realizedPerpPnlAtomic?: string;
@@ -133,6 +137,7 @@ interface DashboardState {
       hedgeRatioBps: number;
       effectiveLeverageX: number | null;
       unrelatedVenueCollateralAtomic: string;
+      externalCollateralNetDeltaAtomic?: string;
       attributableStrategyCollateralAtomic: string;
       marginStatusNote: string;
     };
@@ -296,6 +301,7 @@ export default function TradeTerminal() {
   const [discoveredWallets, setDiscoveredWallets] = useState<DiscoveredSolanaWallet[]>([]);
   const [connected, setConnected] = useState<ConnectedBrowserWallet | null>(null);
   const connectedRef = useRef<ConnectedBrowserWallet | null>(null);
+  const authAddressRef = useRef<string | null>(null);
   const refreshSeqRef = useRef(0);
   const [dash, setDash] = useState<DashboardState | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -333,11 +339,17 @@ export default function TradeTerminal() {
 
   const refreshState = useCallback(async (walletAddr?: string) => {
     const seq = ++refreshSeqRef.current;
-    const q = walletAddr ? `?wallet=${encodeURIComponent(walletAddr)}` : '';
+    const canQueryPrivate = Boolean(walletAddr && authAddressRef.current === walletAddr);
+    const q = canQueryPrivate ? `?wallet=${encodeURIComponent(walletAddr!)}` : '';
     const res = await fetch(`/api/state${q}`, { cache: 'no-store' });
     const data = (await res.json()) as DashboardState & { error?: string };
     if (!res.ok) {
       throw new Error(data.error ?? 'Failed to fetch state');
+    }
+    if (data.authSession?.authenticated && data.authSession.address) {
+      authAddressRef.current = data.authSession.address;
+    } else if (data.authSession && !data.authSession.authenticated) {
+      authAddressRef.current = null;
     }
     if (seq === refreshSeqRef.current) {
       setDash(data);
@@ -454,6 +466,7 @@ export default function TradeTerminal() {
     if (!verRes.ok || !ver.authenticatedAddress) {
       throw new Error(ver.error ?? 'Wallet ownership challenge verification failed');
     }
+    authAddressRef.current = ver.authenticatedAddress;
   };
 
   const handleConnect = (w: DiscoveredSolanaWallet) =>
@@ -468,6 +481,7 @@ export default function TradeTerminal() {
   const handleDisconnect = () =>
     runTask('Disconnecting wallet', async () => {
       await fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+      authAddressRef.current = null;
       if (connectedRef.current) await disconnectStandardWallet(connectedRef.current.wallet);
       connectedRef.current = null;
       setConnected(null);
@@ -581,7 +595,9 @@ export default function TradeTerminal() {
           operationId,
           leg,
           userAddress: connected.address,
-          slippageBps: Number(slippageBps),
+          ...(leg === 'spot' || leg === 'perp' || leg === 'recovery_spot'
+            ? { slippageBps: Number(slippageBps) }
+            : {}),
           ...extra,
         }),
       });
@@ -1479,7 +1495,16 @@ export default function TradeTerminal() {
                         Confirmed Contributed: <span data-testid="pos-contributed-collateral">{fmtUnits(activeStrategy.contributedPerpCollateralAtomic ?? activeStrategy.perpDepositFakeUsdcAtomic, 6, 2)}</span> fakeUsdc
                       </div>
                       <div className="text-[10px] text-slate-500">
-                        Attributable: {fmtUnits(activeStrategy.attributableRemainingCollateralAtomic, 6, 2)} · Unrelated Protected: {fmtUnits(activeStrategy.unrelatedVenueCollateralBeforeAtomic, 6, 2)} fakeUsdc
+                        Attributable: {fmtUnits(activeStrategy.attributableRemainingCollateralAtomic, 6, 2)} · Protected Unrelated/External:{' '}
+                        {fmtUnits(
+                          (
+                            BigInt(activeStrategy.unrelatedVenueCollateralBeforeAtomic ?? '0') +
+                            BigInt(activeStrategy.externalCollateralNetDeltaAtomic ?? '0')
+                          ).toString(),
+                          6,
+                          2,
+                        )}{' '}
+                        fakeUsdc
                       </div>
                     </div>
                     <div className="rounded border border-slate-800 bg-[#070b12] p-3">
@@ -1488,7 +1513,10 @@ export default function TradeTerminal() {
                         {activeStrategy.residualBaseAtoms} atoms
                       </div>
                       <div className="text-[10px] text-emerald-300">
-                        Hedge: {activeStrategy.hedgePolicyState} ({activeStrategy.liveMonitoring?.hedgeRatioBps ?? '—'} bps) · Margin: {activeStrategy.marginPolicyState}
+                        Hedge: {activeStrategy.hedgePolicyState} ({activeStrategy.liveMonitoring?.hedgeRatioBps ?? '—'} bps) · Margin:{' '}
+                        {activeStrategy.marginPolicyState === 'UNKNOWN'
+                          ? 'UNKNOWN (Venue schedule missing)'
+                          : activeStrategy.marginPolicyState}
                       </div>
                     </div>
                     <div className="rounded border border-slate-800 bg-[#070b12] p-3">
@@ -1504,9 +1532,26 @@ export default function TradeTerminal() {
                       </div>
                     </div>
                   </div>
+                  {(activeStrategy.externalChangeStatus === 'DETECTED' ||
+                    dash?.wallet?.authoritativeAccount.automationState === 'PAUSED_RECONCILIATION') && (
+                    <div
+                      data-testid="external-change-banner"
+                      className="rounded border border-amber-700/70 bg-amber-950/35 px-3 py-2 text-[11px] text-amber-200"
+                    >
+                      PAUSED_RECONCILIATION: {activeStrategy.externalChangeNote ?? 'External venue balance/position change detected; excluded from strategy PnL and withdrawable entitlement.'}
+                    </div>
+                  )}
                   <p className="text-[11px] text-slate-400">
                     Unrelated native SOL in wallet ({fmtUnits(dash?.wallet?.solBalanceLamports, 9, 4)} SOL total)
-                    and pre-existing unrelated Phoenix collateral ({fmtUnits(activeStrategy.unrelatedVenueCollateralBeforeAtomic, 6, 2)} fakeUsdc)
+                    and pre-existing/external Phoenix collateral ({fmtUnits(
+                      (
+                        BigInt(activeStrategy.unrelatedVenueCollateralBeforeAtomic ?? '0') +
+                        BigInt(activeStrategy.externalCollateralNetDeltaAtomic ?? '0')
+                      ).toString(),
+                      6,
+                      2,
+                    )}{' '}
+                    fakeUsdc)
                     are kept strictly separate from strategy-attributed inventory ({fmtUnits(activeStrategy.attributedSpotAtoms, 9, 6)} SOL).
                   </p>
                 </>

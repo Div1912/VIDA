@@ -147,6 +147,11 @@ export class OperationCoordinator {
   }
 
   private restoreFromStore(store: VidaSqliteStore): void {
+    this.operationsById.clear();
+    this.idempotencyIndex.clear();
+    this.reservedByAccount.clear();
+    this.withdrawalsById.clear();
+    this.receiptsByOpId.clear();
     this.seq = store.getSeq();
     for (const op of store.loadAllOperationsRaw()) {
       this.operationsById.set(op.operationId, op);
@@ -162,6 +167,12 @@ export class OperationCoordinator {
       const list = this.receiptsByOpId.get(r.operationId) ?? [];
       list.push(r);
       this.receiptsByOpId.set(r.operationId, list);
+    }
+  }
+
+  reloadFromStore(): void {
+    if (this.options?.store) {
+      this.restoreFromStore(this.options.store);
     }
   }
 
@@ -293,6 +304,10 @@ export class OperationCoordinator {
       quoteId: intent.quoteId,
       quoteExpiresAtMs: intent.quoteExpiresAtMs,
       maxSlippageBps: intent.maxSlippageBps,
+      approvedMinSpotOutAtomic: intent.approvedMinSpotOutAtomic,
+      approvedPerpRefBidTicks: intent.approvedPerpRefBidTicks,
+      approvedPerpRefAskTicks: intent.approvedPerpRefAskTicks,
+      approvedPerpLimitTicks: intent.approvedPerpLimitTicks,
       lifecycle: 'READY',
       txLifecycle: 'NOT_SUBMITTED',
       spotTxLifecycle: 'NOT_SUBMITTED',

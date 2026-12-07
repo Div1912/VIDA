@@ -26,7 +26,12 @@ export interface ConnectedBrowserWallet {
 
 export class BrowserWalletError extends Error {
   constructor(
-    readonly code: 'NO_WALLET_INSTALLED' | 'CONNECT_REJECTED' | 'SIGN_REJECTED' | 'UNSUPPORTED_WALLET',
+    readonly code:
+      | 'NO_WALLET_INSTALLED'
+      | 'CONNECT_REJECTED'
+      | 'SIGN_REJECTED'
+      | 'UNSUPPORTED_WALLET'
+      | 'UNSUPPORTED_LOCALNET_CHAIN',
     message: string,
   ) {
     super(message);
@@ -66,7 +71,10 @@ export function subscribeSolanaWallets(onChange: (wallets: DiscoveredSolanaWalle
   };
 }
 
-export async function connectStandardWallet(wallet: Wallet): Promise<ConnectedBrowserWallet> {
+export async function connectStandardWallet(
+  wallet: Wallet,
+  options?: { requiredChain?: IdentifierString },
+): Promise<ConnectedBrowserWallet> {
   const connectFeature = wallet.features['standard:connect'] as
     | { connect: (input?: { silent?: boolean }) => Promise<{ accounts: readonly WalletAccount[] }> }
     | undefined;
@@ -91,23 +99,21 @@ export async function connectStandardWallet(wallet: Wallet): Promise<ConnectedBr
     );
   }
 
-  const solAccount = accounts.find((a) => a.chains.some((c) => c.startsWith('solana:'))) ?? accounts[0];
-  if (!solAccount) {
-    throw new BrowserWalletError('CONNECT_REJECTED', 'No Solana account returned by wallet');
+  const requiredChain: IdentifierString = options?.requiredChain ?? ('solana:localnet' as IdentifierString);
+  const matchingAccount = accounts.find((a) => a.chains.includes(requiredChain));
+  if (!matchingAccount) {
+    throw new BrowserWalletError(
+      'UNSUPPORTED_LOCALNET_CHAIN',
+      `${wallet.name} does not advertise required chain ${requiredChain}; refusing silent fallback to ${accounts[0]?.chains.join(', ') ?? 'devnet/mainnet'}`,
+    );
   }
-
-  const preferredChain: IdentifierString =
-    solAccount.chains.find((c) => c === 'solana:localnet') ??
-    solAccount.chains.find((c) => c === 'solana:devnet') ??
-    solAccount.chains.find((c) => c === 'solana:mainnet') ??
-    ('solana:devnet' as IdentifierString);
 
   return {
     walletName: wallet.name,
-    address: solAccount.address,
-    account: solAccount,
+    address: matchingAccount.address,
+    account: matchingAccount,
     wallet,
-    chain: preferredChain,
+    chain: requiredChain,
   };
 }
 

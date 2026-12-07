@@ -133,9 +133,41 @@ export type ExecutionFailureClassification =
   | 'UNKNOWN_TX_OUTCOME'
   | 'PARTIAL_EXECUTION';
 
+export type LegName = 'spot' | 'perp' | 'withdraw' | 'deposit' | 'recovery_spot';
+
+export type LegAttemptStatus =
+  | 'PREPARED'
+  | 'SIGNED'
+  | 'SUBMITTED'
+  | 'CONFIRMED'
+  | 'FAILED'
+  | 'EXPIRED'
+  | 'UNKNOWN'
+  | 'REJECTED_PRE_SUBMIT';
+
+export interface LegAttemptRecord {
+  readonly operationId: string;
+  readonly leg: LegName;
+  readonly attemptNo: number;
+  status: LegAttemptStatus;
+  signature?: string;
+  readonly messageBytesB64: string;
+  readonly unsignedWireB64: string;
+  readonly summaryJson?: string;
+  readonly boundAmountAtomic: bigint;
+  readonly quoteId?: string;
+  readonly quoteExpiresAtMs?: number;
+  readonly blockhash: string;
+  readonly lastValidBlockHeight: bigint;
+  readonly createdAtMs: number;
+  updatedAtMs: number;
+  errorCode?: string;
+}
+
 export interface PreparedActionBinding {
   readonly operationId: string;
-  readonly leg: 'spot' | 'perp' | 'withdraw' | 'deposit' | 'recovery_spot';
+  readonly leg: LegName;
+  readonly attemptNo?: number;
   readonly ownerId: string;
   readonly accountId: string;
   readonly strategyId?: string;
@@ -143,6 +175,8 @@ export interface PreparedActionBinding {
   readonly operationType: IntentSpec['operationType'];
   readonly actionType: string;
   readonly boundAmountAtomic: bigint;
+  readonly minOutAmountAtomic?: bigint;
+  readonly priceLimitTicks?: bigint;
   readonly assetMint: string;
   readonly quoteId?: string;
   readonly quoteExpiresAtMs?: number;
@@ -150,8 +184,12 @@ export interface PreparedActionBinding {
   readonly policyVersion: number;
   readonly accountRevision: number;
   readonly messageBytesB64: string;
+  readonly unsignedWireB64?: string;
+  readonly summaryJson?: string;
   readonly blockhash: string;
   readonly lastValidBlockHeight: bigint;
+  readonly preTraderSignedBaseLots?: bigint;
+  readonly preTraderCollateralAtomic?: bigint;
   readonly preparedAtMs: number;
 }
 
@@ -173,6 +211,10 @@ export interface IntentSpec {
   readonly targetCloseBaseLots?: bigint;
   readonly targetCloseSpotAtoms?: bigint;
   readonly requestedWithdrawMode?: 'EXACT_NET' | 'ALL';
+  readonly approvedMinSpotOutAtomic?: bigint;
+  readonly approvedPerpRefBidTicks?: bigint;
+  readonly approvedPerpRefAskTicks?: bigint;
+  readonly approvedPerpLimitTicks?: bigint;
 }
 
 export interface PersistedLegReceipt {
@@ -250,6 +292,15 @@ export interface PersistedStrategyRecord {
   readonly spotFeesLamports: bigint;
   readonly perpFeesLamports: bigint;
   readonly withdrawalFeesLamports?: bigint;
+  readonly externalCollateralNetDeltaAtomic?: bigint;
+  readonly lastReconciledTraderCollateralAtomic?: bigint;
+  readonly lastReconciledPerpBaseLots?: bigint;
+  readonly externalChangeStatus?:
+    | 'NONE'
+    | 'EXTERNAL_DEPOSIT_DETECTED'
+    | 'EXTERNAL_WITHDRAWAL_DETECTED'
+    | 'EXTERNAL_POSITION_CHANGE_DETECTED';
+  readonly externalChangeNote?: string;
   readonly fundingSettledAtomic: bigint | null;
   readonly fundingCompleteness: 'COMPLETE' | 'INCOMPLETE_LOCAL_FIXTURE';
   readonly userInstructionText: string;
@@ -277,6 +328,10 @@ export interface OperationRecord {
   readonly quoteId?: string;
   readonly quoteExpiresAtMs?: number;
   readonly maxSlippageBps?: bigint;
+  readonly approvedMinSpotOutAtomic?: bigint;
+  readonly approvedPerpRefBidTicks?: bigint;
+  readonly approvedPerpRefAskTicks?: bigint;
+  readonly approvedPerpLimitTicks?: bigint;
   lifecycle: OperationLifecycle;
   txLifecycle: TransactionLifecycle;
   spotTxLifecycle: TransactionLifecycle;

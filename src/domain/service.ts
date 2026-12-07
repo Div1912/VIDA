@@ -52,6 +52,7 @@ export interface AuthoritativeAccountState {
   readonly availableFreeQuoteAtomic: bigint;
   readonly withdrawableCollateralAtomic?: bigint;
   readonly authorityState: DecisionInput['authorityState'];
+  readonly automationState?: DecisionInput['automationState'];
   readonly policy: StrategyPolicy;
   readonly environment: ExecutionEnvironment;
 }
@@ -68,6 +69,10 @@ export interface ServiceActionRequest {
   readonly targetCloseBaseLots?: bigint;
   readonly targetCloseSpotAtoms?: bigint;
   readonly requestedWithdrawMode?: 'EXACT_NET' | 'ALL';
+  readonly approvedMinSpotOutAtomic?: bigint;
+  readonly approvedPerpRefBidTicks?: bigint;
+  readonly approvedPerpRefAskTicks?: bigint;
+  readonly approvedPerpLimitTicks?: bigint;
   readonly decisionInput: DecisionInput;
 }
 
@@ -160,7 +165,14 @@ export class StrategyApplicationService {
     this.executionContext = options?.executionContext ?? 'LIVE_OR_TESTNET';
     this.requireAuthenticatedActor = options?.requireAuthenticatedActor ?? false;
     this.store = options?.store;
+    this.reloadFromStore();
+  }
+
+  reloadFromStore(): void {
+    this.coordinator.reloadFromStore();
     if (this.store) {
+      this.authoritativeAccounts.clear();
+      this.trustedCapabilities.clear();
       for (const [acctId, state] of this.store.loadAllAccountStates()) {
         this.authoritativeAccounts.set(acctId, state);
       }
@@ -308,6 +320,10 @@ export class StrategyApplicationService {
         : unreservedFree;
 
     // Bind exclusively to authoritative snapshot fields; never use caller policy fallback.
+    const effectiveAutomation =
+      authSnapshot.automationState && authSnapshot.automationState !== 'ENABLED'
+        ? authSnapshot.automationState
+        : req.decisionInput.automationState;
     const effectiveDecisionInput: DecisionInput = {
       ...req.decisionInput,
       operationType: req.operationType,
@@ -315,6 +331,7 @@ export class StrategyApplicationService {
       routeId: req.routeId ?? '',
       accountRevision: authSnapshot.accountRevision,
       authorityState: authSnapshot.authorityState,
+      automationState: effectiveAutomation,
       policy: authSnapshot.policy,
       availableFreeQuoteAtomic: availableForOp,
     };
@@ -399,6 +416,10 @@ export class StrategyApplicationService {
         targetCloseBaseLots: req.targetCloseBaseLots,
         targetCloseSpotAtoms: req.targetCloseSpotAtoms,
         requestedWithdrawMode: req.requestedWithdrawMode,
+        approvedMinSpotOutAtomic: req.approvedMinSpotOutAtomic,
+        approvedPerpRefBidTicks: req.approvedPerpRefBidTicks,
+        approvedPerpRefAskTicks: req.approvedPerpRefAskTicks,
+        approvedPerpLimitTicks: req.approvedPerpLimitTicks,
       });
 
       const uiLabel = projectUiLabel(op);

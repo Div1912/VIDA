@@ -145,10 +145,36 @@ test('E2E — Auth challenge, preview allocation, collateral 15!=30, partial/ful
   await expect(page.getByTestId('environment-banner')).toContainText('LOCAL TEST ENVIRONMENT');
   await expect(page.getByTestId('environment-banner')).toContainText('DEPLOYED P0/P2: BLOCKED');
 
+  // Task 6 auth boundary check: unauthenticated /api/state hides private data & rejects ?wallet= with 401
+  const connectedAddr = await page.evaluate(
+    () => (window as unknown as Record<string, string>).__vidaWalletAddress,
+  );
+  const unauthStateRes = await page.request.get('/api/state');
+  expect(unauthStateRes.status()).toBe(200);
+  const unauthStateJson = (await unauthStateRes.json()) as {
+    wallet: unknown;
+    strategies: unknown[];
+    operations: unknown[];
+    withdrawals: unknown[];
+  };
+  expect(unauthStateJson.wallet).toBeNull();
+  expect(unauthStateJson.strategies).toEqual([]);
+  expect(unauthStateJson.operations).toEqual([]);
+  expect(unauthStateJson.withdrawals).toEqual([]);
+
+  const unauthPrivateRes = await page.request.get(`/api/state?wallet=${connectedAddr}`);
+  expect(unauthPrivateRes.status()).toBe(401);
+
   // 1. Connect genuine WebCrypto Wallet Standard provider, verify wallet-signed session auth & fund via faucet
   await page.getByTestId('connect-wallet-VIDA Ed25519 Test Wallet').click();
   await expect(page.getByTestId('connected-wallet-badge')).toBeVisible();
   await expect(page.getByTestId('auth-session-badge')).toContainText('AUTH VERIFIED');
+
+  // Cross-account /api/state?wallet=<other> MUST return 403 once authenticated!
+  const crossAccountRes = await page.request.get(
+    '/api/state?wallet=11111111111111111111111111111111',
+  );
+  expect(crossAccountRes.status()).toBe(403);
   await page.getByTestId('btn-local-faucet').click();
   await expect(page.getByTestId('info-banner')).toContainText('Seeded local test balances');
   await expect(page.getByTestId('bal-jup-usdc')).toContainText('25.00');

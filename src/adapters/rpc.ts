@@ -52,6 +52,56 @@ export class ConfirmedTransactionFailureError extends Error {
   }
 }
 
+export class PreflightSimulationError extends Error {
+  constructor(
+    message: string,
+    readonly rpcCode?: number,
+  ) {
+    super(message);
+    this.name = 'PreflightSimulationError';
+  }
+}
+
+function extractSolanaErrorDetails(err: unknown): { isPreflight: boolean; rpcCode?: number; text: string } {
+  const seen = new Set<unknown>();
+  const parts: string[] = [];
+  let rpcCode: number | undefined;
+
+  const visit = (val: unknown, depth: number) => {
+    if (val === null || val === undefined || depth > 5 || seen.has(val)) return;
+    if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+      parts.push(String(val));
+      return;
+    }
+    if (typeof val === 'object') {
+      seen.add(val);
+      const obj = val as Record<string, unknown>;
+      if (typeof obj.message === 'string') parts.push(obj.message);
+      if (typeof obj.__serverMessage === 'string') parts.push(obj.__serverMessage);
+      if (typeof obj.code === 'number') {
+        if (rpcCode === undefined) rpcCode = obj.code;
+        parts.push(`code=${obj.code}`);
+      }
+      if (Array.isArray(obj.logs)) {
+        parts.push(obj.logs.join(' '));
+      }
+      if (obj.context !== undefined) visit(obj.context, depth + 1);
+      if (obj.cause !== undefined) visit(obj.cause, depth + 1);
+      if (obj.data !== undefined) visit(obj.data, depth + 1);
+      if (obj.err !== undefined) visit(obj.err, depth + 1);
+    }
+  };
+  visit(err, 0);
+  const text = parts.join(' | ');
+  const lower = text.toLowerCase();
+  const isPreflight =
+    rpcCode === -32002 ||
+    lower.includes('simulation failed') ||
+    lower.includes('custom program error') ||
+    lower.includes('instructionerror');
+  return { isPreflight, rpcCode, text };
+}
+
 export interface SignatureConfirmationStatus {
   readonly found: boolean;
   readonly slot?: bigint;
@@ -132,12 +182,24 @@ export class LocalSolanaTransport {
     expectedSignature?: string,
     options?: { maxConfirmPolls?: number },
   ): Promise<SubmittedTxResult> {
-    const submittedSig = await this.rpc
-      .sendTransaction(wireBase64 as Parameters<ReturnType<typeof createSolanaRpc>['sendTransaction']>[0], {
-        encoding: 'base64',
-        preflightCommitment: 'confirmed',
-      })
-      .send();
+    let submittedSig: Signature;
+    try {
+      submittedSig = await this.rpc
+        .sendTransaction(wireBase64 as Parameters<ReturnType<typeof createSolanaRpc>['sendTransaction']>[0], {
+          encoding: 'base64',
+          preflightCommitment: 'confirmed',
+        })
+        .send();
+    } catch (err) {
+      const info = extractSolanaErrorDetails(err);
+      if (info.isPreflight) {
+        throw new PreflightSimulationError(
+          `Preflight simulation failed before broadcast: ${info.text}`,
+          info.rpcCode,
+        );
+      }
+      throw err;
+    }
 
     const envPolls =
       process.env.VIDA_CONFIRM_MAX_POLLS !== undefined
@@ -330,6 +392,34 @@ export class LocalSolanaTransport {
       confirmationStatus: st.confirmationStatus ?? undefined,
       err: st.err ?? undefined,
     };
+  }
+
+  async getRecentSignaturesForAddress(
+    pubkey: string,
+    limit = 30,
+  ): Promise<
+    Array<{
+      readonly signature: string;
+      readonly slot: bigint;
+      readonly err: unknown;
+      readonly confirmationStatus?: string;
+    }>
+  > {
+    const res = (await this.readWithRetry(() =>
+      this.rawRpcCall('getSignaturesForAddress', [pubkey, { limit }]),
+    )) as Array<{
+      signature: string;
+      slot: number;
+      err: unknown;
+      confirmationStatus?: string | null;
+    }> | null;
+    if (!Array.isArray(res)) return [];
+    return res.map((r) => ({
+      signature: r.signature,
+      slot: BigInt(r.slot),
+      err: r.err ?? null,
+      confirmationStatus: r.confirmationStatus ?? undefined,
+    }));
   }
 
   async timeTravelSlots(slotsDelta: bigint): Promise<bigint> {

@@ -118,6 +118,9 @@ export interface PhoenixLiveMarketSnapshot {
   readonly status: number;
   readonly bestBidUsd: number | null;
   readonly bestAskUsd: number | null;
+  readonly bestBidTicks: bigint | null;
+  readonly bestAskTicks: bigint | null;
+  readonly tickSizeInQuoteLotsPerBaseLot: bigint;
   readonly midUsd: number | null;
   readonly bidDepthBaseLots: bigint;
   readonly askDepthBaseLots: bigint;
@@ -187,6 +190,68 @@ export function formatPhoenixBaseUnitsFromLots(baseLotsAbs: bigint): string {
   const whole = baseLotsAbs / 100n;
   const frac = (baseLotsAbs % 100n).toString().padStart(2, '0');
   return `${whole.toString()}.${frac}`;
+}
+
+export class PhoenixPriceBoundError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'PhoenixPriceBoundError';
+  }
+}
+
+/**
+ * Derive exact tick-aligned conservative execution bound from live orderbook ticks and approved bps.
+ * Never uses arbitrary hardcoded fallback prices.
+ * - SHORT (Ask): minimum acceptable price ceil(bestBidTicks * (10000 - slippageBps) / 10000)
+ * - LONG (Bid):  maximum acceptable price floor(bestAskTicks * (10000 + slippageBps) / 10000)
+ */
+export function computeConservativePerpPriceBound(params: {
+  side: 'SHORT' | 'LONG';
+  bestBidTicks: bigint | null;
+  bestAskTicks: bigint | null;
+  slippageBps: bigint;
+  tickSizeInQuoteLotsPerBaseLot: bigint;
+  baseLotDecimals: number;
+}): {
+  readonly referenceTicks: bigint;
+  readonly limitTicks: bigint;
+  readonly priceLimitUsd: string;
+} {
+  if (params.slippageBps < 0n || params.slippageBps >= 10_000n) {
+    throw new PhoenixPriceBoundError(
+      'INVALID_SLIPPAGE_BOUND',
+      `Slippage bps ${params.slippageBps.toString()} out of valid [0, 9999] bounds`,
+    );
+  }
+  const refTicks = params.side === 'SHORT' ? params.bestBidTicks : params.bestAskTicks;
+  if (refTicks === null || refTicks <= 0n) {
+    throw new PhoenixPriceBoundError(
+      'MISSING_MARKET_BOOK_PRICE',
+      `Phoenix orderbook has no live ${params.side === 'SHORT' ? 'bid' : 'ask'} ticks`,
+    );
+  }
+  const limitTicks =
+    params.side === 'SHORT'
+      ? (refTicks * (10_000n - params.slippageBps) + 9_999n) / 10_000n
+      : (refTicks * (10_000n + params.slippageBps)) / 10_000n;
+  if (limitTicks <= 0n) {
+    throw new PhoenixPriceBoundError(
+      'INVALID_PRICE_LIMIT_TICKS',
+      `Computed price limit ticks ${limitTicks.toString()} must be positive`,
+    );
+  }
+  const usd = ticksToUsdWithMarketParams(limitTicks, {
+    tickSize: Number(params.tickSizeInQuoteLotsPerBaseLot),
+    baseLotsDecimals: params.baseLotDecimals,
+  });
+  return {
+    referenceTicks: refTicks,
+    limitTicks,
+    priceLimitUsd: usd.toFixed(6),
+  };
 }
 
 export class PhoenixPerpLocalAdapter {
@@ -480,6 +545,8 @@ export class PhoenixPerpLocalAdapter {
     };
     const topBid = ob.bids[0];
     const topAsk = ob.asks[0];
+    const bestBidTicks = topBid ? BigInt(topBid.orderId.priceInTicks) : null;
+    const bestAskTicks = topAsk ? BigInt(topAsk.orderId.priceInTicks) : null;
     const bestBidUsd = topBid ? ticksToUsdWithMarketParams(topBid.orderId.priceInTicks, mp) : null;
     const bestAskUsd = topAsk ? ticksToUsdWithMarketParams(topAsk.orderId.priceInTicks, mp) : null;
     const midUsd =
@@ -492,6 +559,9 @@ export class PhoenixPerpLocalAdapter {
       status: ob.header.marketStatus,
       bestBidUsd,
       bestAskUsd,
+      bestBidTicks,
+      bestAskTicks,
+      tickSizeInQuoteLotsPerBaseLot: BigInt(ob.header.tickSizeInQuoteLotsPerBaseLot),
       midUsd,
       bidDepthBaseLots: ob.bids.reduce((acc, b) => acc + b.order.numBaseLotsRemaining, 0n),
       askDepthBaseLots: ob.asks.reduce((acc, a) => acc + a.order.numBaseLotsRemaining, 0n),
@@ -755,6 +825,7 @@ export class PhoenixPerpLocalAdapter {
     baseUnits: string;
     priceLimitUsd: string;
     reduceOnly: boolean;
+    expectedPriceInTicks?: bigint;
   }): Promise<PreparedUnsignedTransaction> {
     await this.refreshLocalOracleAndSpline();
     const info = await this.resolveUserTraderInfo(params.userAddress);
@@ -788,6 +859,16 @@ export class PhoenixPerpLocalAdapter {
         baseLotsDecimals: market.baseLotDecimals,
       },
     );
+    if (
+      params.expectedPriceInTicks !== undefined &&
+      (orderPacket.priceInTicks === null ||
+        BigInt(orderPacket.priceInTicks) !== params.expectedPriceInTicks)
+    ) {
+      throw new PhoenixPriceBoundError(
+        'PRICE_TICK_MISMATCH',
+        `Encoded packet priceInTicks ${String(orderPacket.priceInTicks)} !== expected conservative bound ${params.expectedPriceInTicks.toString()}`,
+      );
+    }
 
     const ix = buildPlaceMarketOrderIxResolved({
       exchange: {

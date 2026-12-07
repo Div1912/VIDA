@@ -2,6 +2,8 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
+  LegAttemptRecord,
+  LegName,
   OperationRecord,
   PersistedLegReceipt,
   PersistedStrategyRecord,
@@ -151,6 +153,15 @@ export class VidaSqliteStore {
         issued_at_ms INTEGER NOT NULL,
         expires_at_ms INTEGER NOT NULL,
         revoked_at_ms INTEGER
+      );
+
+      CREATE TABLE IF NOT EXISTS leg_attempts (
+        operation_id TEXT NOT NULL,
+        leg TEXT NOT NULL,
+        attempt_no INTEGER NOT NULL,
+        payload_json TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (operation_id, leg, attempt_no)
       );
     `);
   }
@@ -517,6 +528,42 @@ export class VidaSqliteStore {
     this.db
       .prepare('UPDATE auth_sessions SET revoked_at_ms = ? WHERE token_hash = ?')
       .run(revokedAtMs, tokenHash);
+  }
+
+  saveLegAttempt(attempt: LegAttemptRecord): void {
+    this.db
+      .prepare(
+        'INSERT INTO leg_attempts (operation_id, leg, attempt_no, payload_json, updated_at_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT(operation_id, leg, attempt_no) DO UPDATE SET payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms',
+      )
+      .run(
+        attempt.operationId,
+        attempt.leg,
+        attempt.attemptNo,
+        jsonStringifyBigInt(attempt),
+        attempt.updatedAtMs,
+      );
+  }
+
+  loadLegAttempts(operationId?: string, leg?: LegName): LegAttemptRecord[] {
+    let rows: { payload_json: string }[];
+    if (operationId && leg) {
+      rows = this.db
+        .prepare(
+          'SELECT payload_json FROM leg_attempts WHERE operation_id = ? AND leg = ? ORDER BY attempt_no ASC',
+        )
+        .all(operationId, leg) as { payload_json: string }[];
+    } else if (operationId) {
+      rows = this.db
+        .prepare(
+          'SELECT payload_json FROM leg_attempts WHERE operation_id = ? ORDER BY attempt_no ASC',
+        )
+        .all(operationId) as { payload_json: string }[];
+    } else {
+      rows = this.db
+        .prepare('SELECT payload_json FROM leg_attempts ORDER BY operation_id ASC, attempt_no ASC')
+        .all() as { payload_json: string }[];
+    }
+    return rows.map((r) => jsonParseBigInt<LegAttemptRecord>(r.payload_json));
   }
 
   close(): void {
