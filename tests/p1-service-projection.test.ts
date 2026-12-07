@@ -39,6 +39,11 @@ function makeDecisionInput(overrides: Partial<DecisionInput> = {}): DecisionInpu
 
 test('P1.9 service returns HTTP 200 with submitted:false and no operation when decision is BLOCKED or ABSTAIN', () => {
   const svc = new StrategyApplicationService();
+  svc.setAuthoritativeAccountState('acct_svc_1', {
+    accountRevision: 1,
+    availableFreeQuoteAtomic: 100_000_000n,
+    authorityState: 'VALID',
+  });
 
   const blocked = svc.submitAction({
     clientKey: 'svc_blocked_1',
@@ -75,6 +80,11 @@ test('P1.9 service returns HTTP 200 with submitted:false and no operation when d
 
 test('P1.10 unproven route capability fails closed even when policy decision allows', () => {
   const svc = new StrategyApplicationService();
+  svc.setAuthoritativeAccountState('acct_svc_1', {
+    accountRevision: 1,
+    availableFreeQuoteAtomic: 100_000_000n,
+    authorityState: 'VALID',
+  });
   const res = svc.submitAction({
     clientKey: 'svc_unproven_1',
     ownerId: 'owner_1',
@@ -94,6 +104,11 @@ test('P1.10 unproven route capability fails closed even when policy decision all
 
 test('P1.11 service idempotent replay, 409 payload conflict, UNKNOWN projection, and withdrawal payout check', () => {
   const svc = new StrategyApplicationService();
+  svc.setAuthoritativeAccountState('acct_svc_1', {
+    accountRevision: 1,
+    availableFreeQuoteAtomic: 100_000_000n,
+    authorityState: 'VALID',
+  });
   const input = makeDecisionInput({ userInstructionText: 'Cap slippage at 25 bps' });
 
   const first = svc.submitAction({

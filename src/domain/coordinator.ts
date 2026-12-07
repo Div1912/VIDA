@@ -52,11 +52,21 @@ export function evaluateStrategyDecision(input: DecisionInput): StrategyDecision
     status = 'BLOCKED';
     reasons.push('AUTOMATION_OR_USER_PAUSED');
   }
-  if (opType === 'ENTER_PAIR' && input.automationState !== 'ENABLED') {
-    status = 'BLOCKED';
-    if (!reasons.includes('AUTOMATION_OR_USER_PAUSED')) {
-      reasons.push('AUTOMATION_OR_USER_PAUSED');
+  if (input.automationState !== 'ENABLED') {
+    if (opType === 'ENTER_PAIR') {
+      status = 'BLOCKED';
+      if (!reasons.includes('AUTOMATION_OR_USER_PAUSED')) {
+        reasons.push('AUTOMATION_OR_USER_PAUSED');
+      }
+    } else if (input.controlMode === 'DELEGATED') {
+      // Delegated automation cannot masquerade as owner-authorized exit/recovery when paused
+      status = 'BLOCKED';
+      reasons.push('DELEGATED_BLOCKED_WHILE_PAUSED');
     }
+  }
+  if (opType === 'WITHDRAW' && input.controlMode === 'DELEGATED') {
+    status = 'BLOCKED';
+    reasons.push('DELEGATED_CANNOT_WITHDRAW');
   }
   if (input.controlMode === 'SUGGEST') {
     status = 'BLOCKED';
@@ -194,6 +204,8 @@ export class OperationCoordinator {
       reservedQuoteAtomic: intent.reservedQuoteAtomic,
       lifecycle: 'READY',
       txLifecycle: 'NOT_SUBMITTED',
+      spotTxLifecycle: 'NOT_SUBMITTED',
+      perpTxLifecycle: 'NOT_SUBMITTED',
       spotOrderLifecycle: 'NOT_SUBMITTED',
       perpOrderLifecycle: 'NOT_SUBMITTED',
     };
@@ -221,6 +233,61 @@ export class OperationCoordinator {
   }
 
   /**
+   * Record a separate leg signature before broadcasting that leg.
+   */
+  markLegSigned(
+    operationId: string,
+    leg: 'spot' | 'perp',
+    signature: string,
+  ): OperationRecord {
+    const op = this.operationsById.get(operationId);
+    if (!op) throw new Error(`Unknown operation ${operationId}`);
+    if (!signature) {
+      throw new DomainConflictError('EMPTY_SIGNATURE', 'Signature is required');
+    }
+    if (leg === 'spot') {
+      op.spotTxSignature = signature;
+    } else {
+      op.perpTxSignature = signature;
+    }
+    return op;
+  }
+
+  /**
+   * Update a single leg's transport lifecycle independently.
+   */
+  markLegSubmitted(
+    operationId: string,
+    leg: 'spot' | 'perp',
+    txLifecycle: OperationRecord['txLifecycle'],
+  ): OperationRecord {
+    const op = this.operationsById.get(operationId);
+    if (!op) throw new Error(`Unknown operation ${operationId}`);
+    if (leg === 'spot') {
+      op.spotTxLifecycle = txLifecycle;
+    } else {
+      op.perpTxLifecycle = txLifecycle;
+    }
+    if (txLifecycle === 'UNKNOWN') {
+      op.lifecycle = 'RECONCILING';
+      op.txLifecycle = 'UNKNOWN';
+    } else {
+      if (op.lifecycle === 'READY') {
+        op.lifecycle = 'RUNNING';
+        op.txLifecycle = 'SUBMITTED';
+      }
+      const spotConfirmed =
+        op.spotTxLifecycle === 'CONFIRMED' || op.spotTxLifecycle === 'FINALIZED';
+      const perpConfirmed =
+        op.perpTxLifecycle === 'CONFIRMED' || op.perpTxLifecycle === 'FINALIZED';
+      if (spotConfirmed && perpConfirmed && op.lifecycle !== 'RECONCILING') {
+        op.txLifecycle = 'CONFIRMED';
+      }
+    }
+    return op;
+  }
+
+  /**
    * Mark an operation UNKNOWN on timeout/transport ambiguity.
    * Reservation remains held; blind replay as a new operation is blocked.
    */
@@ -235,13 +302,13 @@ export class OperationCoordinator {
 
   /**
    * Reconcile a confirmed or failed operation and release its reservation once terminal.
-   * Refuses SUCCEEDED without confirmed/finalized transport evidence.
+   * Refuses SUCCEEDED without confirmed/finalized transport evidence and postconditions.
    */
   reconcileTerminal(
     operationId: string,
     outcome: 'SUCCEEDED' | 'FAILED' | 'CANCELED',
     txLifecycle: OperationRecord['txLifecycle'],
-    evidence?: { txSignature?: string },
+    evidence?: { txSignature?: string; postconditionsVerified?: boolean },
   ): OperationRecord {
     const op = this.operationsById.get(operationId);
     if (!op) throw new Error(`Unknown operation ${operationId}`);
@@ -250,16 +317,40 @@ export class OperationCoordinator {
     }
 
     if (outcome === 'SUCCEEDED') {
+      if (evidence?.postconditionsVerified === false) {
+        throw new DomainConflictError(
+          'POSTCONDITIONS_NOT_RECONCILED',
+          'Cannot mark operation SUCCEEDED before post-execution position and balance reconciliation',
+        );
+      }
+      const usesPerLegTracking =
+        op.spotTxLifecycle !== 'NOT_SUBMITTED' || op.perpTxLifecycle !== 'NOT_SUBMITTED';
+      if (
+        usesPerLegTracking &&
+        (op.operationType === 'ENTER_PAIR' || op.operationType === 'EXIT_PAIR')
+      ) {
+        const spotOk =
+          op.spotTxLifecycle === 'CONFIRMED' || op.spotTxLifecycle === 'FINALIZED';
+        const perpOk =
+          op.perpTxLifecycle === 'CONFIRMED' || op.perpTxLifecycle === 'FINALIZED';
+        if (!spotOk || !perpOk) {
+          throw new DomainConflictError(
+            'PAIR_LEG_NOT_CONFIRMED',
+            'Cannot mark paired operation SUCCEEDED until both spot and perp legs are confirmed',
+          );
+        }
+      }
       const hasConfirm = txLifecycle === 'CONFIRMED' || txLifecycle === 'FINALIZED';
-      const sig = evidence?.txSignature ?? op.txSignature;
+      const sig =
+        evidence?.txSignature ?? op.txSignature ?? op.spotTxSignature ?? op.perpTxSignature;
       if (!hasConfirm || (evidence !== undefined && !sig)) {
         throw new DomainConflictError(
           'UNCONFIRMED_SUCCEEDED_REJECTED',
           'Cannot mark operation SUCCEEDED without CONFIRMED/FINALIZED finality',
         );
       }
-      if (sig) {
-        op.txSignature = sig;
+      if (evidence?.txSignature) {
+        op.txSignature = evidence.txSignature;
       }
     }
 

@@ -1,5 +1,4 @@
 import {
-  address,
   appendTransactionMessageInstructions,
   compressTransactionMessageUsingAddressLookupTables,
   createSolanaRpc,
@@ -13,6 +12,8 @@ import {
   signTransactionMessageWithSigners,
   type Address,
   type Instruction,
+  type Signature,
+  type Transaction,
   type TransactionSigner,
 } from '@solana/kit';
 
@@ -25,10 +26,46 @@ export function assertLocalRpcUrl(rpcUrl: string): void {
   }
 }
 
+export interface SignedTransactionEnvelope {
+  readonly signature: string;
+  readonly signedTx: Transaction;
+  readonly wireBase64: string;
+}
+
 export interface SubmittedTxResult {
   readonly signature: string;
   readonly slot: bigint;
   readonly feeLamports: bigint;
+}
+
+export interface ParsedTokenBalanceEntry {
+  readonly accountIndex: number;
+  readonly mint: string;
+  readonly owner?: string;
+  readonly uiTokenAmount: { readonly amount: string; readonly decimals: number };
+}
+
+export interface ParsedInnerInstruction {
+  readonly index: number;
+  readonly instructions: readonly {
+    readonly programId?: string;
+    readonly parsed?: {
+      readonly type?: string;
+      readonly info?: Record<string, unknown>;
+    };
+  }[];
+}
+
+export interface ParsedTransactionReceipt {
+  readonly slot: bigint;
+  readonly feeLamports: bigint;
+  readonly err: unknown;
+  readonly accountKeys: readonly string[];
+  readonly preBalances: readonly bigint[];
+  readonly postBalances: readonly bigint[];
+  readonly preTokenBalances: readonly ParsedTokenBalanceEntry[];
+  readonly postTokenBalances: readonly ParsedTokenBalanceEntry[];
+  readonly innerInstructions: readonly ParsedInnerInstruction[];
 }
 
 export class LocalSolanaTransport {
@@ -39,11 +76,11 @@ export class LocalSolanaTransport {
     this.rpc = createSolanaRpc(rpcUrl);
   }
 
-  async sendAndConfirm(
+  async signOnly(
     feePayer: TransactionSigner,
     instructions: readonly Instruction[],
     altAddresses: readonly Address[] = [],
-  ): Promise<SubmittedTxResult> {
+  ): Promise<SignedTransactionEnvelope> {
     const alts =
       altAddresses.length > 0
         ? await fetchAddressesForLookupTables([...altAddresses], this.rpc)
@@ -63,11 +100,21 @@ export class LocalSolanaTransport {
           : tx,
     );
 
-    const signed = await signTransactionMessageWithSigners(message);
-    const localSig = getSignatureFromTransaction(signed);
-    const wire = getBase64EncodedWireTransaction(signed);
+    const signedTx = await signTransactionMessageWithSigners(message);
+    const signature = getSignatureFromTransaction(signedTx);
+    const wireBase64 = getBase64EncodedWireTransaction(signedTx);
+    return { signature, signedTx, wireBase64 };
+  }
+
+  async broadcastAndConfirm(
+    wireBase64: string,
+    expectedSignature?: string,
+  ): Promise<SubmittedTxResult> {
     const submittedSig = await this.rpc
-      .sendTransaction(wire, { encoding: 'base64', preflightCommitment: 'confirmed' })
+      .sendTransaction(wireBase64 as Parameters<ReturnType<typeof createSolanaRpc>['sendTransaction']>[0], {
+        encoding: 'base64',
+        preflightCommitment: 'confirmed',
+      })
       .send();
 
     let slot = 0n;
@@ -96,9 +143,62 @@ export class LocalSolanaTransport {
       .send();
 
     return {
-      signature: localSig,
+      signature: expectedSignature ?? submittedSig,
       slot,
       feeLamports: details?.meta?.fee ?? 0n,
+    };
+  }
+
+  async sendAndConfirm(
+    feePayer: TransactionSigner,
+    instructions: readonly Instruction[],
+    altAddresses: readonly Address[] = [],
+  ): Promise<SubmittedTxResult> {
+    const signed = await this.signOnly(feePayer, instructions, altAddresses);
+    return this.broadcastAndConfirm(signed.wireBase64, signed.signature);
+  }
+
+  async getParsedTransactionReceipt(signature: string): Promise<ParsedTransactionReceipt> {
+    const raw = (await this.rawRpcCall('getTransaction', [
+      signature,
+      { commitment: 'confirmed', encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 },
+    ])) as {
+      slot: number;
+      transaction: {
+        message: { accountKeys: ({ pubkey: string } | string)[] };
+      };
+      meta: {
+        fee: number;
+        err: unknown;
+        preBalances: number[];
+        postBalances: number[];
+        preTokenBalances?: ParsedTokenBalanceEntry[];
+        postTokenBalances?: ParsedTokenBalanceEntry[];
+        innerInstructions?: ParsedInnerInstruction[];
+        loadedAddresses?: { writable?: string[]; readonly?: string[] };
+      };
+    } | null;
+
+    if (!raw || !raw.meta) {
+      throw new Error(`Missing parsed transaction receipt for ${signature}`);
+    }
+
+    const staticKeys = raw.transaction.message.accountKeys.map((k) =>
+      typeof k === 'string' ? k : k.pubkey,
+    );
+    const loadedWritable = raw.meta.loadedAddresses?.writable ?? [];
+    const loadedReadonly = raw.meta.loadedAddresses?.readonly ?? [];
+
+    return {
+      slot: BigInt(raw.slot),
+      feeLamports: BigInt(raw.meta.fee),
+      err: raw.meta.err,
+      accountKeys: [...staticKeys, ...loadedWritable, ...loadedReadonly],
+      preBalances: raw.meta.preBalances.map((n) => BigInt(n)),
+      postBalances: raw.meta.postBalances.map((n) => BigInt(n)),
+      preTokenBalances: raw.meta.preTokenBalances ?? [],
+      postTokenBalances: raw.meta.postTokenBalances ?? [],
+      innerInstructions: raw.meta.innerInstructions ?? [],
     };
   }
 
@@ -119,6 +219,35 @@ export class LocalSolanaTransport {
     const res = await this.rpc.getAccountInfo(pubkey, { encoding: 'base64', commitment: 'confirmed' }).send();
     if (!res.value) return null;
     return new Uint8Array(Buffer.from(res.value.data[0], 'base64'));
+  }
+
+  async getProcessedSlot(): Promise<bigint> {
+    const slot = (await this.rawRpcCall('getSlot', [{ commitment: 'processed' }])) as number;
+    return BigInt(slot);
+  }
+
+  async timeTravelSlots(slotsDelta: bigint): Promise<bigint> {
+    const current = await this.getProcessedSlot();
+    const target = Number(current + slotsDelta);
+    const res = (await this.rawRpcCall('surfnet_timeTravel', [
+      { absoluteSlot: target },
+    ])) as { absoluteSlot: number };
+    return BigInt(res.absoluteSlot);
+  }
+
+  async airdropLocal(pubkey: Address, lamportsAmount: bigint): Promise<Signature> {
+    const sig = (await this.rawRpcCall('requestAirdrop', [
+      pubkey,
+      Number(lamportsAmount),
+    ])) as Signature;
+    for (let i = 0; i < 30; i++) {
+      const st = (await this.rpc.getSignatureStatuses([sig]).send()).value[0];
+      if (st?.confirmationStatus === 'confirmed' || st?.confirmationStatus === 'finalized') {
+        return sig;
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    throw new Error(`Local airdrop ${sig} confirm timeout`);
   }
 
   async rawRpcCall(method: string, params: unknown[]): Promise<unknown> {

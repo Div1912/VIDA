@@ -269,6 +269,11 @@ test('P1.19 (Defect E) SIMULATED cannot authorize live path, authoritative state
   const simSvc = new StrategyApplicationService(new OperationCoordinator(), {
     executionContext: 'ISOLATED_SIMULATION',
   });
+  simSvc.setAuthoritativeAccountState('acct_reg_1', {
+    accountRevision: 1,
+    availableFreeQuoteAtomic: 100_000_000n,
+    authorityState: 'VALID',
+  });
   const simAllowed = simSvc.submitAction({
     clientKey: 'ck_sim_iso',
     ownerId: 'owner_1',

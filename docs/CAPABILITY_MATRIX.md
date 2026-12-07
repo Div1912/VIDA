@@ -47,14 +47,14 @@ These levels are evidence labels, not an automatic ladder to production permissi
 | Antigravity surface and version | Antigravity IDE |
 | Node / package manager / runtime | Node `v24.15.0`, npm `11.12.1` (`package-lock.json`) |
 | Frontend and API framework | Not selected (deferred until route blockers resolved) |
-| Solana client and wallet integration | `@solana/kit` `8.6.0` (lockfile), `@solana/sysvars` `8.6.0` (devnet RPC + finalized CLI test-keypair SOL transfer verified; browser wallet C09 not built) |
+| Solana client and wallet integration | `@solana/kit` `8.6.0` (lockfile), `@solana/sysvars` `8.6.0` (devnet RPC + finalized CLI test-keypair SOL transfer verified; programmatic browser-wallet handoff boundary `src/wallet/wallet-handoff.ts` tested offline & against Surfpool signer; live browser-extension DOM signing UI not built) |
 | Jupiter API schema/version | Swap V2 `https://api.jup.ag/swap/v2/order` & `/build` (verified mainnet HTTP 200; no devnet spot qualification) |
 | Phoenix SDK exact version and program identity | `@ellipsis-labs/rise` `0.13.0` (lockfile, dedupes `@solana/kit@8.6.0`, MIT, `engines.bun: >=1.4.4`, imports/derives PDAs in Node `v24.15.0`; Legacy `@ellipsis-labs/phoenix-sdk` excluded). Localnet fixture program IDs: `phoenixEternal` `EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih`, `ember` `EMBERpYNE6ehWmXymZZS2skiFmCa9V5dp14e1iduM5qy` |
 | Rust / program framework / test runtime | Not installed (WSL2 Ubuntu path available for P4) |
 | Hyperliquid SDK/API and account modes | P6 qualification; do not preinstall |
 | Dependency override and rationale | None |
 | Lockfile owner | Implementation owner |
-| Validation evidence | `npm run typecheck` + `npm test` (11/11 P1 deterministic tests); `p0-devnet-transport.ts` finalized devnet transfer `5LvaYy...WiHe9S`; `p0-phoenix-artifact-probe.ts` dumped mainnet `.so`s (devnet null); `rise-public` LiteSVM blocked on `litesvm-win32-x64-msvc` (2026-12-07) |
+| Validation evidence | `npm run typecheck` (exit `0`), `npm test` (`26/26` P1 + P2 regression tests), `npm run test:surfpool` (`3/3` Surfpool integration tests), `npx tsx scripts/p2-local-vertical-slice.ts` (corrected local slice + 150-slot withdrawal), `p0-devnet-transport.ts` finalized transfer `5LvaYy...WiHe9S`; Phoenix Devnet null & Vite/browser UI not built (2026-12-07) |
 
 For each selected dependency record: official publisher/source, exact version or immutable revision, exports actually used, peers, supported runtime, license, reproducible install command, proof command and evidence ID. Verify wallet signing and serialization after any relevant change. Check the dependency graph for incompatible duplicate client versions; an override is not proof of compatibility.
 
@@ -72,4 +72,4 @@ Requalify affected rows when package/program/API, account mode, supported networ
 
 | C20 | Surfpool 1.9.0 local mainnet-fork (`http://127.0.0.1:8899`) | SIMULATED (Jupiter spot executed; Phoenix blocked by external co-signer/keeper) | Jupiter V2 `/build` `SOL <-> USDC` swaps confirmed & reconciled locally (`56fX9j...xUo7C`, `4J2CYT...jVSBc`). Unmodified Phoenix mainnet-fork requires external onboarding co-signer `EzkM8Y...2P4Z` & spline `oracleAuthority` `8wTcJd...CMidR`. |
 
-| C21 | P2 local Surfpool vertical slice (`Jupiter V2 + Phoenix @ellipsis-labs/rise`) | SIMULATED (local Surfpool 1.9.0; deployed P0/P2 remain BLOCKED) | End-to-end `ENTER_PAIR` + `EXIT_PAIR` executed locally on `127.0.0.1:8899` (`3UYB5X...`, `5kfdiP...`, `kg8Aus...`, `7G4teT...`), decoded `Trader` reconciled `-5 -> 0` lots, USDC `3135673 -> 0`. Uses local fixture authorities/collateral. |
+| C21 | P2 local Surfpool vertical slice (`Jupiter V2 + Phoenix @ellipsis-labs/rise`) | SIMULATED (local Surfpool 1.9.0; deployed P0/P2 remain BLOCKED) | Corrected `ENTER_PAIR` (`USDC -> SOL` + `-16` lots SOL-PERP short sized from `161,103,243` swap lamports, `3t1quU...`, `4FLQ5n...`), `EXIT_PAIR` (`ReduceOnly` + attributed-only spot sell, `4vL2EB...`, `42VVAT...`, `finalPerpBaseLots: 0`, `finalLifecycle: CLOSED`), 150-slot withdrawal cooldown (`5uKvwQ...`, `1,000,000` `fakeUsdc` `PAID`), and fail-closed service/partial-failure/wallet-rejection tests (`26/26` `npm test`, `3/3` `npm run test:surfpool`). Uses local fixture authorities and distinct `EPjFW...`/`CN3tY...` mints. |

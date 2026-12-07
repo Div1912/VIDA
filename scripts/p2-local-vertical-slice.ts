@@ -6,11 +6,24 @@ async function main() {
   });
   console.log('P2_LOCAL_VERTICAL_SLICE_RECEIPT:', {
     ...receipt,
-    spotUsdcReceived: receipt.spotUsdcReceived.toString(),
+    unrelatedWalletSolBeforeLamports: receipt.unrelatedWalletSolBeforeLamports.toString(),
+    unrelatedWalletSolAfterLamports: receipt.unrelatedWalletSolAfterLamports.toString(),
+    jupiterUsdcBeforeAtomic: receipt.jupiterUsdcBeforeAtomic.toString(),
+    jupiterUsdcAfterEntryAtomic: receipt.jupiterUsdcAfterEntryAtomic.toString(),
+    jupiterUsdcAfterExitAtomic: receipt.jupiterUsdcAfterExitAtomic.toString(),
+    phoenixFakeUsdcBeforeAtomic: receipt.phoenixFakeUsdcBeforeAtomic.toString(),
+    phoenixFakeUsdcAfterWithdrawAtomic: receipt.phoenixFakeUsdcAfterWithdrawAtomic.toString(),
+    spotEnterFeeLamports: receipt.spotEnterFeeLamports.toString(),
+    spotEnterRentLockedLamports: receipt.spotEnterRentLockedLamports.toString(),
+    actualPurchasedSpotSolLamports: receipt.actualPurchasedSpotSolLamports.toString(),
+    perpShortSizedLots: receipt.perpShortSizedLots.toString(),
     openPerpBaseLots: receipt.openPerpBaseLots.toString(),
     openPerpBaseAtoms: receipt.openPerpBaseAtoms.toString(),
+    openResidualBaseAtoms: receipt.openResidualBaseAtoms.toString(),
+    spotSoldLamports: receipt.spotSoldLamports.toString(),
+    finalAttributedSpotAtoms: receipt.finalAttributedSpotAtoms.toString(),
     finalPerpBaseLots: receipt.finalPerpBaseLots.toString(),
-    finalUsdcBalance: receipt.finalUsdcBalance.toString(),
+    withdrawDeliveredFakeUsdcAtomic: receipt.withdrawDeliveredFakeUsdcAtomic.toString(),
   });
 }
 

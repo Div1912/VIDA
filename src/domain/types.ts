@@ -142,9 +142,13 @@ export interface OperationRecord {
   readonly reservedQuoteAtomic: bigint;
   lifecycle: OperationLifecycle;
   txLifecycle: TransactionLifecycle;
+  spotTxLifecycle: TransactionLifecycle;
+  perpTxLifecycle: TransactionLifecycle;
   spotOrderLifecycle: OrderLifecycle;
   perpOrderLifecycle: OrderLifecycle;
   txSignature?: string;
+  spotTxSignature?: string;
+  perpTxSignature?: string;
   lastErrorCode?: string;
 }
 
