@@ -123,3 +123,21 @@ None yet. Append concise records after actual work. Keep detailed logs in the re
     2. `run2_fwd` (`4Q8JZ4URt2kn4Zah8vRAW9pNzaQycz9JJEqBHtVGM45VSerpPiaU2MvG2BHzGAnyqfDeqYvR2NqdMFNh8KS8Nypf`, slot `530425979`): `ownerPreSol: 19,997,235,525` -> `ownerPostSol: 19,996,230,525` (`-1,005,000` = `-1,000,000` WSOL swap input `- 5,000` tx fee); `dUSDC`: `145,020` -> `290,040`.
     3. `run2_rev` (`3PjT7VBERNpJL42DjYT8Gg3BJ8v6oGNv9h9xvTsNKFjiG26dJNvdD5ponG6Fym6AK2FmzySnGjNzhmVPFoTjRzJF`, slot `530425986`): consumed cumulative `290,040` `dUSDC` (`290,040` -> `0`); `ownerPreSol: 19,996,230,525` -> `ownerPostSol: 19,998,215,528` (`+1,985,003` = `+1,990,003` unwrapped WSOL output `- 5,000` tx fee).
   - **Net across all 3 txs:** `-779,472` lamports (`-15,000` tx fees, `-9,997` AMM spread/swap fees on `2,000,000 -> 1,990,003` SOL, `-754,475` rent). Round-trip swap mechanics on `dwSOL/dUSDC` CLMM (`FXAXqgjNK6JVzVV2frumKTEuxC8hTEUhVTJTRhMMwLmM`) are reconciled to the exact lamport; `SOL/dUSDT` remains blocked (`0` pools).
+
+## 2026-12-07 — Clean Checkout, Phoenix WSL2 LiteSVM, and Surfpool Qualification
+
+- **Clean Checkout Verification (Task 1):**
+  - Commit `361b18f` (`git clone d:\Dev\VIDA <scratch>/clean-checkout`): `npm ci --no-audit --no-fund` (`added 60 packages`), `npm run typecheck` (exit `0`), `npm test` (`14 passed, 0 failed, 0 skipped`).
+- **Phoenix WSL2 LiteSVM Execution (Task 3, `Ellipsis-Labs/rise-public` @ `eee611d22791bf56f88d9ec23f83815f387658fe`, WSL2 Ubuntu 24.04.2 LTS, `bun 1.4.5`):**
+  - Verified SHA-256 in WSL2: `phoenix_eternal.so` (`de072ffb995179fc20629f9eed1537ae43e02521edc0cba3d4c724d2409f4698`), `phoenix_ember_program.so` (`cbf33bb02b0f6b30dcc8083e80ee7e3e9565647236b084074fc754aa6753ded0`).
+  - `RISE_SDK_LOCALNET_REQUIRE_PROGRAMS=1` results:
+    - `tests/sdk-localnet-fixture.test.ts`: **8 passed, 0 failed**.
+    - `tests/sdk-localnet-vm.test.ts`: **2 passed** (`loads locally built programs...`, `builds and executes SDK deposit and withdraw instructions`), **2 failed** (Flight tests missing `RISE_SDK_LOCALNET_FLIGHT_SO`).
+    - `tests/sdk-localnet-flows.test.ts`: **21 passed, 1 failed** (`executes Hawkeye view functions...` missing `RISE_SDK_LOCALNET_HAWKEYE_SO`). Core deposit, subaccount, market/limit order, stop-loss, close, cancel, 150-slot cooldown, and withdraw flows passed in LiteSVM using `default-localnet.json` fixture setup.
+- **Surfpool 1.9.0 Qualification (Task 4, `http://127.0.0.1:8899` mainnet-beta fork `5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`):**
+  - Local-only ephemeral signer `EjWvL1AN875nZgMobc66B1RjDCgrWdwXnsQNzZFF1pxL`, seeded with `2,000,000,000` lamports via Surfpool `requestAirdrop`.
+  - **Jupiter Swap V2 `/build` (`SOL <-> USDC`):**
+    - Forward (`0.01` SOL -> `USDC`): confirmed slot `478547716`, tx `56fX9jfjw9t7KRyyzYLP6rub5hhokbVhhsTCqCKRrnZK48ReWReEnnwwHvHndum4jkP2w3wXnc5NZzgkDZMxUo7C`, `usdcReceived: 626444` (`expectedOut: 626444`).
+    - Reverse (`626444` `USDC` -> `SOL`): confirmed slot `478547719`, tx `4J2CYTJGyH3AKmZnvWFSvaYFQaHHCcqLKTLLdQtQgGxoftYsvofWsirpLswadRNoXtbWjMAGgQCo1QRYjqvjVSBc`, `usdcAfter: 0`, `solAfter: 1998493124` (`netSolDelta: -1506876`).
+  - **Phoenix Perps on unmodified mainnet-fork:** `GlobalConfig` (`2zskx2...qtUZ`), `SOL` market (`71Si24...SsC2`, `1,185,216` bytes), and `SOL` spline (`EVhkqu...KEqM`, `10,800` bytes) exist on Surfpool, **but** `buildRegisterIxs` requires external Phoenix backend co-signer `EzkM8YbCkBLaCqX2cdxtMyxfTLpKui3mWQWnhe5w2P4Z` and spline updates require `oracleAuthority` `8wTcJd...CMidR` (`spotPriceStaleThreshold: 50` slots).
+  - **What this does NOT prove:** Local Surfpool / LiteSVM execution is not deployed Devnet or mainnet execution; paired spot+perp execution remains unqualified.

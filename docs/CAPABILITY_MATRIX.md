@@ -69,3 +69,5 @@ Requalify affected rows when package/program/API, account mode, supported networ
 
 | C18 | Velocity Devnet perpetuals (`@velocity-exchange/sdk@0.27.0`) | BLOCKED | Program `vELoC1audYbSYVRXn1vPaV8Axoa9oU6BYmNGZZBDZ1P` & `SOL-PERP` active on Devnet; blocked on Windows `yellowstone-grpc` NAPI binary and undocumented `<FAUCET_PROGRAM_ID>` for `dUSDT` (`GqmEqYsy8EyvofDpmtFxK8zhYrgWgNokAtYoduQdL7v6`). |
 | C19 | Raydium Devnet spot (`@raydium-io/raydium-sdk-v2@0.2.88-alpha`) | EXECUTED_TEST (dwSOL/dUSDC only) / BLOCKED (SOL/dUSDT) | Forward/reverse CLMM swaps confirmed on `dwSOL/dUSDC` (`FXAXqgjNK6JVzVV2frumKTEuxC8hTEUhVTJTRhMMwLmM`); `0` Devnet pools exist for Velocity `dUSDT` (`GqmEqYsy8EyvofDpmtFxK8zhYrgWgNokAtYoduQdL7v6`). |
+
+| C20 | Surfpool 1.9.0 local mainnet-fork (`http://127.0.0.1:8899`) | SIMULATED (Jupiter spot executed; Phoenix blocked by external co-signer/keeper) | Jupiter V2 `/build` `SOL <-> USDC` swaps confirmed & reconciled locally (`56fX9j...xUo7C`, `4J2CYT...jVSBc`). Unmodified Phoenix mainnet-fork requires external onboarding co-signer `EzkM8Y...2P4Z` & spline `oracleAuthority` `8wTcJd...CMidR`. |

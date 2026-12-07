@@ -34,3 +34,5 @@ Never silently convert a blocked runtime capability into an accepted feature. An
 
 
 | D22 | Accepted P0 isolation | Qualify Velocity (`0.27.0`) and Raydium (`0.2.88-alpha`) in `.local/qualify-velocity-raydium/` without modifying VIDA's `@solana/kit@8.6.0` lockfile; Velocity+Raydium Devnet route remains BLOCKED | `@velocity-exchange/sdk` requires `@solana/web3.js@1.99.0` and `@triton-one/yellowstone-grpc` (no Windows NAPI), `<FAUCET_PROGRAM_ID>` is undocumented, and Raydium Devnet has 0 `SOL/dUSDT` pools. Reopen when `<FAUCET_PROGRAM_ID>` + Linux/WSL2 execution or alternative qualified route is provided. |
+
+| D23 | Accepted P1 completion & P0 gate preserved | P1 gate marked PASSED (`14/14` tests on clean clone); P0 remains BLOCKED and P2 is NOT started | Neither Devnet (Velocity+Raydium) nor unmodified Surfpool (Phoenix+Jupiter) supports both legs end-to-end without missing faucet/onboarding authority. Do not weaken P0/P2 gates or claim local LiteSVM/Surfpool as deployed execution. |
